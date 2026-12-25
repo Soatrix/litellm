@@ -1,3 +1,13 @@
+# Soatrix rules, these come first
+
+This repository builds Soatrix's own LiteLLM image. Read `soatrix/README.md` before any change.
+
+- Our changes live in `soatrix/`, as small patches on an official LiteLLM release. The rest of the tree is a copy of the original project, kept for reading. Editing it has no effect on the image, and the check refuses it.
+- Open pull requests only on `Soatrix/litellm`, with `gh pr create --repo Soatrix/litellm --base main`. Never open a pull request or issue, comment or push on `BerriAI/litellm`.
+- This repository is public. Never commit keys, a DSN, prompts, internal addresses or GlitchTip links.
+- Never press "Sync fork" on GitHub, and never merge the original project's branches.
+- The rest of this file is the original project's advice for its own contributors. Where it differs, these rules win.
+
 Do not write comments unless they are any of:
 - absolutely necessary to explain some very complex business logic (in which case, keep it concise and clear)
 - used as an input for tools to read and act on. For example:

@@ -1,0 +1,452 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Soatrix <soatrix@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 13:38:59 +0000
+Subject: [PATCH] Make requests wait in a queue
+
+Requests over the key's or the provider's per-minute limit wait for a free slot instead of failing with a 429.
+---
+ litellm/llms/custom_httpx/request_queue.py | 384 +++++++++++++++++++++
+ litellm/llms/openai/common_utils.py        |  11 +-
+ litellm/proxy/proxy_server.py              |   2 +
+ 3 files changed, 393 insertions(+), 4 deletions(-)
+ create mode 100644 litellm/llms/custom_httpx/request_queue.py
+
+diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
+new file mode 100644
+index 0000000..0f3f5da
+--- /dev/null
++++ b/litellm/llms/custom_httpx/request_queue.py
+@@ -0,0 +1,384 @@
++"""Makes requests wait for a free slot at the model provider instead of failing with a 429.
++
++Two parts share one queue:
++
++- ``QueueTransport`` sits under the OpenAI client, so it sees every single send to the provider, also the
++  router's retries and fallbacks. Sends are spaced evenly and sessions take turns. When the provider
++  refuses a model, the request keeps its place and the model is paused.
++- ``QueueMiddleware`` sits around the proxy. When the answer would be a 429 from the provider or from a key's
++  own per-minute limit, it runs the request again later. The client only sees a slower answer.
++
++Settings (environment variables):
++  LITELLM_QUEUE_PER_MINUTE  sends a minute, 0 or unset turns the queue off
++  LITELLM_QUEUE_HOSTS       provider hosts it covers, separated by commas (default integrate.api.nvidia.com)
++  LITELLM_QUEUE_MAX_WAIT    seconds a request may wait (default 150, clients give up on silence after 300)
++
++The queue lives in one process, so with several workers each has its own.
++"""
++
++import asyncio
++import contextvars
++import json
++import logging
++import os
++import re
++import time
++from collections import deque
++from collections.abc import Mapping, MutableMapping
++from dataclasses import dataclass, field
++from functools import lru_cache
++from typing import Final
++
++import httpx
++from starlette.types import ASGIApp, Message, Receive, Scope, Send
++
++LOG: Final = logging.getLogger("litellm.request_queue")
++QUEUED_PATHS: Final = ("/v1/messages", "/chat/completions", "/v1/responses")
++KEY_LIMIT: Final = re.compile(rb"rate limit exceeded for (api_key|key|user|team|model_per_key)", re.I)
++STATED_WAIT: Final = re.compile(rb"try again in (\d+) ?s", re.I)
++KEY_LIMIT_WAIT: Final = 5.0
++TRIAL_SECONDS: Final = 30.0
++SESSION_MEMORY: Final = 3600.0
++
++
++@dataclass
++class Entry:
++    """One request from a client, for as long as it is being handled."""
++
++    session: str
++    deadline: float
++    retry_at: float | None = None
++
++
++@dataclass(eq=False)
++class Ticket:
++    """One send that waits for its turn."""
++
++    session: str
++    model: str
++    go: "asyncio.Future[bool]"
++    sent: float = 0.0
++
++
++@dataclass
++class ModelState:
++    """After a refusal the model pauses, then a single send tries whether it answers again."""
++
++    until: float = 0.0
++    paused_at: float = 0.0
++    refusals: int = 0
++    trial: Ticket | None = None
++
++    def is_open(self, now: float) -> bool:
++        if now < self.until:
++            return False
++        return not self.refusals or self.trial is None or now - self.trial.sent > TRIAL_SECONDS
++
++    def is_out(self, now: float) -> bool:
++        """Refused twice in a row, so callers do better with a fallback than with waiting."""
++        return self.refusals > 1 and now < self.until
++
++
++@dataclass
++class RequestQueue:
++    per_minute: float
++    max_wait: float
++    hosts: frozenset[str]
++    waiting: list[Ticket] = field(default_factory=list)
++    models: dict[str, ModelState] = field(default_factory=dict)
++    sessions: dict[str, float] = field(default_factory=dict)
++    sent_at: deque[float] = field(default_factory=deque)
++    next_slot: float = 0.0
++    longest_wait: float = 0.0
++    pump: "asyncio.Task[None] | None" = None
++
++    def model(self, name: str) -> ModelState:
++        return self.models.setdefault(name, ModelState())
++
++    async def turn(self, session: str, model: str, deadline: float) -> Ticket | None:
++        """Wait for a slot. None when the model is out or the time is up."""
++        now: Final = time.monotonic()
++        if self.model(model).is_out(now) or now >= deadline:
++            return None
++        ticket: Final = Ticket(session, model, asyncio.get_running_loop().create_future())
++        self.sessions.setdefault(session, now)
++        self.waiting.append(ticket)
++        if self.pump is None or self.pump.done():
++            # An empty context keeps the pump from holding on to the request that happened to start it.
++            self.pump = asyncio.get_running_loop().create_task(self.run(), context=contextvars.Context())
++        try:
++            admitted: Final = await asyncio.wait_for(ticket.go, deadline - now)
++        except asyncio.TimeoutError:
++            return None
++        except asyncio.CancelledError:
++            self.finished(ticket)
++            raise
++        finally:
++            if ticket in self.waiting:
++                self.waiting.remove(ticket)
++        self.longest_wait = max(self.longest_wait, time.monotonic() - now)
++        return ticket if admitted else None
++
++    async def run(self) -> None:
++        last_report = time.monotonic()
++        while self.waiting:
++            now = time.monotonic()
++            self.release(now)
++            if now - last_report > 60:
++                last_report = now
++                self.report(now)
++            await asyncio.sleep(0.05)
++
++    def release(self, now: float) -> None:
++        for ticket in [t for t in self.waiting if self.model(t.model).is_out(now)]:
++            self.waiting.remove(ticket)
++            if not ticket.go.done():
++                ticket.go.set_result(False)
++        if now < self.next_slot:
++            return
++        ready: Final = [t for t in self.waiting if not t.go.done() and self.model(t.model).is_open(now)]
++        if not ready:
++            return
++        ticket = min(ready, key=lambda t: self.sessions.get(t.session, 0.0))
++        self.waiting.remove(ticket)
++        self.next_slot = now + 60 / self.per_minute
++        self.sessions[ticket.session] = ticket.sent = now
++        state: Final = self.model(ticket.model)
++        if state.refusals:
++            state.trial = ticket
++        self.sent_at.append(now)
++        ticket.go.set_result(True)
++
++    def report(self, now: float) -> None:
++        while self.sent_at and self.sent_at[0] < now - 60:
++            self.sent_at.popleft()
++        self.sessions = {k: v for k, v in self.sessions.items() if v > now - SESSION_MEMORY}
++        LOG.warning(
++            "queue: %d waiting, %d sent in the last minute, longest wait %.0f s",
++            len(self.waiting),
++            len(self.sent_at),
++            self.longest_wait,
++        )
++        self.longest_wait = 0.0
++
++    def refused(self, ticket: Ticket, stated: float) -> None:
++        state: Final = self.model(ticket.model)
++        now: Final = time.monotonic()
++        if ticket.sent < state.paused_at:
++            return
++        state.refusals += 1
++        state.paused_at = now
++        state.until = now + (min(stated, 150) or min(15 * 2 ** (state.refusals - 1), 60))
++        LOG.warning("queue: %s refused, pausing it for %.0f s", ticket.model, state.until - now)
++
++    def answered(self, ticket: Ticket) -> None:
++        state: Final = self.model(ticket.model)
++        if state.refusals and ticket.sent >= state.paused_at:
++            LOG.warning("queue: %s answers again", ticket.model)
++            state.refusals = 0
++
++    def finished(self, ticket: Ticket) -> None:
++        state: Final = self.model(ticket.model)
++        if state.trial is ticket:
++            state.trial = None
++
++
++CURRENT: Final[contextvars.ContextVar[Entry | None]] = contextvars.ContextVar("litellm_queue_entry", default=None)
++
++
++@lru_cache(maxsize=1)
++def get_queue() -> RequestQueue | None:
++    per_minute: Final = float(os.environ.get("LITELLM_QUEUE_PER_MINUTE") or 0)
++    if per_minute <= 0:
++        return None
++    hosts: Final = os.environ.get("LITELLM_QUEUE_HOSTS") or "integrate.api.nvidia.com"
++    max_wait: Final = float(os.environ.get("LITELLM_QUEUE_MAX_WAIT") or 150)
++    LOG.warning("queue: on, %.0f requests a minute to %s", per_minute, hosts)
++    return RequestQueue(per_minute, max_wait, frozenset(host.strip() for host in hosts.split(",")))
++
++
++def stated_wait(headers: Mapping[str, str], body: bytes) -> float:
++    header: Final = headers.get("retry-after", "")
++    if header.isdigit():
++        return float(header)
++    found: Final = STATED_WAIT.search(body)
++    return float(found[1]) if found else 0.0
++
++
++def refusal(request: httpx.Request, message: str) -> httpx.Response:
++    return httpx.Response(
++        429,
++        json={"error": {"message": message, "type": "rate_limit_error"}},
++        headers={"x-should-retry": "false"},
++        request=request,
++    )
++
++
++class QueueTransport(httpx.AsyncBaseTransport):
++    def __init__(self, inner: httpx.AsyncBaseTransport, queue: RequestQueue) -> None:
++        self.inner = inner
++        self.queue = queue
++
++    async def aclose(self) -> None:
++        await self.inner.aclose()
++
++    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
++        if request.method != "POST" or request.url.host not in self.queue.hosts:
++            return await self.inner.handle_async_request(request)
++        try:
++            model: Final = str(json.loads(await request.aread()).get("model", ""))
++        except (ValueError, AttributeError):
++            return await self.inner.handle_async_request(request)
++        entry: Final = CURRENT.get() or Entry("litellm itself", time.monotonic() + self.queue.max_wait)
++        while True:
++            ticket = await self.queue.turn(entry.session, model, entry.deadline)
++            if ticket is None:
++                until = max(self.queue.model(model).until, time.monotonic())
++                entry.retry_at = until if entry.retry_at is None else min(entry.retry_at, until)
++                return refusal(request, f"Too Many Requests: {model} is refused by the provider or the queue is full")
++            try:
++                response = await self.inner.handle_async_request(request)
++                if response.status_code != 429:
++                    self.queue.answered(ticket)
++                    return response
++                body = await response.aread()
++                self.queue.refused(ticket, stated_wait(response.headers, body))
++            finally:
++                self.queue.finished(ticket)
++            await response.aclose()
++
++
++def with_queue(transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncBaseTransport | None:
++    queue: Final = get_queue()
++    if queue is None:
++        return transport
++    return QueueTransport(transport or httpx.AsyncHTTPTransport(), queue)
++
++
++async def read_body(receive: Receive) -> bytes | None:
++    parts: Final[list[bytes]] = []
++    while True:
++        message = await receive()
++        if message["type"] == "http.disconnect":
++            return None
++        parts.append(message.get("body", b""))
++        if not message.get("more_body"):
++            return b"".join(parts)
++
++
++@dataclass
++class Attempt:
++    """Passes the answer on, except a 429 that is worth waiting out."""
++
++    send: Send
++    status: int = 0
++    held: list[Message] = field(default_factory=list)
++
++    @property
++    def body(self) -> bytes:
++        return b"".join(m.get("body", b"") for m in self.held)
++
++    async def __call__(self, message: Message) -> None:
++        if message["type"] == "http.response.start":
++            self.status = message["status"]
++        if self.status == 429:
++            self.held.append(message)
++        else:
++            await self.send(message)
++
++
++class QueueMiddleware:
++    def __init__(self, app: ASGIApp) -> None:
++        self.app = app
++
++    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++        queue: Final = get_queue()
++        path: Final = str(scope.get("path", "")).rstrip("/")
++        if queue is None or scope["type"] != "http" or scope["method"] != "POST" or not path.endswith(QUEUED_PATHS):
++            await self.app(scope, receive, send)
++            return
++        body: Final = await read_body(receive)
++        if body is None:
++            return
++        left: Final = asyncio.Event()
++        answering: Final = asyncio.Event()
++
++        async def passing(message: Message) -> None:
++            answering.set()
++            await send(message)
++
++        async def watch() -> None:
++            while (await receive())["type"] != "http.disconnect":
++                pass
++            left.set()
++
++        watcher: Final = asyncio.ensure_future(watch())
++        work: Final = asyncio.ensure_future(self.handle(queue, scope, body, left, passing))
++        try:
++            await asyncio.wait((watcher, work), return_when=asyncio.FIRST_COMPLETED)
++            if not work.done() and not answering.is_set():
++                work.cancel()
++            await asyncio.wait((work,))
++            if not work.cancelled():
++                work.result()
++        finally:
++            for task in (watcher, work):
++                task.cancel()
++
++    async def handle(
++        self, queue: RequestQueue, scope: MutableMapping, body: bytes, left: asyncio.Event, send: Send
++    ) -> None:
++        headers: Final = {k.lower(): v.decode("latin-1") for k, v in scope["headers"]}
++        session: Final = headers.get(b"x-claude-code-session-id") or f"request {id(scope)}"
++        entry: Final = Entry(session, time.monotonic() + queue.max_wait)
++        CURRENT.set(entry)
++        before: Final = {**scope, "state": dict(scope.get("state") or {})}
++
++        while True:
++            attempt = Attempt(send)
++            entry.retry_at = None
++            await self.app(scope, self.replay(body, left), attempt)
++            if not attempt.held:
++                return
++            wait = self.wait_before_retry(entry, attempt.body)
++            if wait is None:
++                for message in attempt.held:
++                    await send(message)
++                return
++            if time.monotonic() + wait >= entry.deadline:
++                await self.hand_back(send)
++                return
++            await asyncio.sleep(wait)
++            scope.clear()
++            scope.update({**before, "state": dict(before["state"])})
++
++    @staticmethod
++    def replay(body: bytes, left: asyncio.Event) -> Receive:
++        messages: Final = iter(({"type": "http.request", "body": body, "more_body": False},))
++
++        async def receive() -> Message:
++            for message in messages:
++                return message
++            await left.wait()
++            return {"type": "http.disconnect"}
++
++        return receive
++
++    @staticmethod
++    def wait_before_retry(entry: Entry, body: bytes) -> float | None:
++        if entry.retry_at is not None:
++            return max(entry.retry_at - time.monotonic(), 1.0)
++        return KEY_LIMIT_WAIT if KEY_LIMIT.search(body) else None
++
++    @staticmethod
++    async def hand_back(send: Send) -> None:
++        """Claude Code sends a request again by itself, but it drops a connection that is silent for 5 minutes."""
++        message: Final = "Rate limit queue: waited too long. Try again in 60 seconds."
++        body: Final = json.dumps({"type": "error", "error": {"type": "rate_limit_error", "message": message}}).encode()
++        headers: Final = [
++            (b"content-type", b"application/json"),
++            (b"content-length", str(len(body)).encode()),
++            (b"retry-after", b"1"),
++        ]
++        await send({"type": "http.response.start", "status": 429, "headers": headers})
++        await send({"type": "http.response.body", "body": body})
+diff --git a/litellm/llms/openai/common_utils.py b/litellm/llms/openai/common_utils.py
+index 9b99293..fedc8fe 100644
+--- a/litellm/llms/openai/common_utils.py
++++ b/litellm/llms/openai/common_utils.py
+@@ -44,6 +44,7 @@ from litellm.llms.custom_httpx.http_handler import (
+     get_ssl_configuration,
+     http2_enabled,
+ )
++from litellm.llms.custom_httpx.request_queue import with_queue
+ from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
+ 
+ 
+@@ -641,10 +642,12 @@ class BaseOpenAILLM:
+ 
+         # Get unified SSL configuration
+         ssl_config: Final = get_ssl_configuration()
+-        transport: Final = AsyncHTTPHandler.create_async_transport(
+-            ssl_context=(ssl_config if isinstance(ssl_config, ssl.SSLContext) else None),
+-            ssl_verify=ssl_config if isinstance(ssl_config, bool) else None,
+-            shared_session=shared_session,
++        transport: Final = with_queue(
++            AsyncHTTPHandler.create_async_transport(
++                ssl_context=(ssl_config if isinstance(ssl_config, ssl.SSLContext) else None),
++                ssl_verify=ssl_config if isinstance(ssl_config, bool) else None,
++                shared_session=shared_session,
++            )
+         )
+ 
+         return httpx.AsyncClient(
+diff --git a/litellm/proxy/proxy_server.py b/litellm/proxy/proxy_server.py
+index 1083f17..3985ad7 100644
+--- a/litellm/proxy/proxy_server.py
++++ b/litellm/proxy/proxy_server.py
+@@ -1030,6 +1030,7 @@ from litellm.proxy.middleware.per_request_root_path_middleware import (
+ )
+ from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
+ from litellm.proxy.middleware.relative_slash_redirect_middleware import RelativeSlashRedirectMiddleware
++from litellm.llms.custom_httpx.request_queue import QueueMiddleware
+ from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
+ from litellm.proxy.middleware.request_size_limit_middleware import (
+     RequestSizeLimitMiddleware,
+@@ -3276,6 +3277,7 @@ _ROUTE_MAX_REQUEST_SIZE_MB: Final[Mapping[tuple[str, str], float]] = MappingProx
+ )
+ 
+ 
++app.add_middleware(QueueMiddleware)
+ app.add_middleware(
+     RequestBodyDecompressionMiddleware,
+     get_max_request_size_mb=lambda: configured_max_request_size_mb() if premium_user is True else None,
