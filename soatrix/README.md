@@ -32,6 +32,15 @@ A merge to `main` publishes the tested image as `ghcr.io/soatrix/litellm:<releas
 
 LiteLLM's database changes only go forward. The tests start the official release again after our build on one database, so a release that breaks the way back fails.
 
+## How the platform team works here
+
+The chain is the same as for Paperclip: one Fix, one QA verdict on the exact head SHA, one Release. Everything goes to `Soatrix/litellm`, branch `main`.
+
+- **Pick work.** Unresolved errors in the GlitchTip project `litellm`, highest count first, and only those LiteLLM's own code causes. A provider being down or refusing requests is not a defect here. Then a newer release, see above. At most one open pull request in this repository at a time.
+- **Fix.** Clone with `gh repo clone Soatrix/litellm`, follow the steps above, and don't build or test on the Paperclip server. The check `test` on GitHub is the proof.
+- **QA.** The patch check fails without the patch for the right reason, no smoke check was weakened, and nothing private is in the diff.
+- **Release.** Squash merge on a green `test` check and an ACCEPT for that SHA. Then confirm the `publish` job passed and report the image name. Nobody but the Founder puts an image live, until the Founder says otherwise. Resolve the GlitchTip issue once the image is live and quiet.
+
 ## The request queue
 
 Requests over a per-minute limit wait instead of failing. Set these on the LiteLLM service:

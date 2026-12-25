@@ -65,6 +65,20 @@ def port_of(name: str, port: int) -> str:
     return "http://127.0.0.1:" + docker("port", name, f"{port}/tcp").splitlines()[0].rsplit(":", 1)[1]
 
 
+def proxy_log() -> str:
+    done = subprocess.run(["docker", "logs", "--tail", "40", f"{RUN}-proxy"], capture_output=True, text=True)
+    return done.stdout + done.stderr
+
+
+def wait_for_database() -> None:
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if docker("exec", f"{RUN}-db", "pg_isready", "-h", "127.0.0.1", check=False).endswith("accepting connections"):
+            return
+        time.sleep(0.5)
+    raise RuntimeError("the test database did not start")
+
+
 def start_proxy(image: str) -> str:
     docker("rm", "-f", f"{RUN}-proxy", check=False)
     docker(
@@ -87,7 +101,7 @@ def start_proxy(image: str) -> str:
         if docker("inspect", "-f", "{{.State.Running}}", f"{RUN}-proxy") != "true":
             break
         time.sleep(1)
-    raise RuntimeError("LiteLLM did not become ready:\n" + docker("logs", "--tail", "40", f"{RUN}-proxy"))
+    raise RuntimeError("LiteLLM did not become ready:\n" + proxy_log())
 
 
 def messages(url: str, key: str, model: str, **extra: object) -> tuple[int, str]:
@@ -216,7 +230,7 @@ def main() -> int:
             "run", "-d", "--name", f"{RUN}-fake", "--network", RUN, "--network-alias", "fake", "-p", "127.0.0.1::9000",
             "-v", f"{HERE / 'fake_services.py'}:/fake.py:ro", "--entrypoint", "python", args.base, "/fake.py",
         )  # fmt: skip
-        time.sleep(3)
+        wait_for_database()
         fake = port_of(f"{RUN}-fake", 9000)
         old = start_proxy(args.base)
         key = make_key(old)
