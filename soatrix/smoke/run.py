@@ -83,7 +83,7 @@ def start_proxy(image: str) -> str:
     docker("rm", "-f", f"{RUN}-proxy", check=False)
     docker(
         "run", "-d", "--name", f"{RUN}-proxy", "--network", RUN, "-p", "127.0.0.1::4000",
-        "-v", f"{HERE / 'config.yaml'}:/config.yaml:ro",
+        "-v", f"{HERE / 'litellm-settings.yaml'}:/config.yaml:ro",
         "-e", f"LITELLM_MASTER_KEY={MASTER}", "-e", "LITELLM_SALT_KEY=smoke-salt",
         "-e", "DATABASE_URL=postgresql://postgres@db:5432/postgres",
         "-e", "SENTRY_DSN=http://smoke@fake:9000/5", "-e", "LITELLM_QUEUE_HOSTS=fake",
