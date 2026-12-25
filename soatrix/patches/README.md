@@ -1,0 +1,1 @@
+One change per patch, named `NNNN-short-name.patch`, applied in order. Next to each patch is `NNNN-short-name.check.py`, which runs inside the image. It must fail on the unpatched base and pass on our build. Make patches with `soatrix/patch.sh`, never by hand.

@@ -1,0 +1,91 @@
+name: Soatrix image
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: soatrix-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CLAUDE_CODE_VERSION: 2.1.358
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      name: ${{ steps.name.outputs.name }}
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the rules
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 soatrix/check.py $BASE
+      - name: Name the build
+        id: name
+        run: |
+          source soatrix/base.env
+          echo "name=${BASE_VERSION}-soatrix.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+      - name: Build
+        env:
+          NAME: ${{ steps.name.outputs.name }}
+        run: soatrix/build.sh "soatrix-litellm:$NAME" "$NAME"
+      - name: Test it the way agents use it
+        env:
+          NAME: ${{ steps.name.outputs.name }}
+        run: |
+          npm install --silent --prefix "$RUNNER_TEMP/claude" "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
+          source soatrix/base.env
+          docker pull -q "litellm/litellm:$BASE_VERSION@$BASE_DIGEST"
+          docker tag "litellm/litellm@$BASE_DIGEST" litellm/litellm:base
+          python3 soatrix/smoke/run.py "soatrix-litellm:$NAME" litellm/litellm:base \
+            --claude "$RUNNER_TEMP/claude/node_modules/.bin/claude"
+      - name: Keep the tested image
+        if: github.ref == 'refs/heads/main'
+        env:
+          NAME: ${{ steps.name.outputs.name }}
+        run: docker save "soatrix-litellm:$NAME" | zstd -T0 -3 -o image.tar.zst
+      - uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: image
+          path: image.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    env:
+      NAME: ${{ needs.test.outputs.name }}
+      REPOSITORY: ghcr.io/soatrix/litellm
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: image
+      - name: Publish the tested image
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          zstd -dc image.tar.zst | docker load
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in "$NAME" qualified; do
+            docker tag "soatrix-litellm:$NAME" "$REPOSITORY:$tag"
+            docker push -q "$REPOSITORY:$tag"
+          done
+          echo "Published \`$REPOSITORY:$NAME\`, also as \`qualified\`." >> "$GITHUB_STEP_SUMMARY"
