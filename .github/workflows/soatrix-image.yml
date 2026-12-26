@@ -5,6 +5,7 @@ on:
     branches: [main]
   push:
     branches: [main]
+    paths-ignore: ["**.md"]
   workflow_dispatch:
 
 permissions:
@@ -84,8 +85,19 @@ jobs:
         run: |
           zstd -dc image.tar.zst | docker load
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for tag in "$NAME" qualified; do
+          for tag in "$NAME" latest; do
             docker tag "soatrix-litellm:$NAME" "$REPOSITORY:$tag"
             docker push -q "$REPOSITORY:$tag"
           done
-          echo "Published \`$REPOSITORY:$NAME\`, also as \`qualified\`." >> "$GITHUB_STEP_SUMMARY"
+          echo "Published \`$REPOSITORY:$NAME\`, also as \`latest\`." >> "$GITHUB_STEP_SUMMARY"
+      - name: Ask EasyPanel to deploy it
+        env:
+          WEBHOOK: ${{ secrets.EASYPANEL_DEPLOY_WEBHOOK }}
+        run: |
+          if [[ -z "$WEBHOOK" ]]; then
+            echo "::warning::Published but not deployed: the secret EASYPANEL_DEPLOY_WEBHOOK is not set"
+            exit 0
+          fi
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 --proto '=https' -X POST "$WEBHOOK") || true
+          [[ "$code" == 2?? ]] || { echo "::error::Published, but EasyPanel did not accept the deploy (HTTP $code)"; exit 1; }
+          echo "EasyPanel accepted the deploy." >> "$GITHUB_STEP_SUMMARY"

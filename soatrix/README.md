@@ -28,7 +28,13 @@ Run `soatrix/next-base.py`. If it prints a newer release, put its two lines in `
 
 ## Releases
 
-A merge to `main` publishes the tested image as `ghcr.io/soatrix/litellm:<release>-soatrix.<number>` and as `:qualified`. Numbered images are never overwritten, so the way back is the number before. Publishing doesn't change the running LiteLLM.
+A merge to `main` publishes the tested image as `ghcr.io/soatrix/litellm:<release>-soatrix.<number>` and as `:latest`, then asks EasyPanel to deploy. The live service runs `:latest`, so **a merge goes live by itself**. The workflow only triggers the deploy, it doesn't wait for it. A merge that changes nothing but Markdown files publishes and deploys nothing.
+
+Each deploy restarts LiteLLM and cuts off the requests running at that moment, so merge one change at a time.
+
+To go back, revert the merge in a new pull request. If LiteLLM is down, the Founder sets the service's image to the numbered image before it, which is never overwritten, and sets it back to `:latest` once a fixed build is out.
+
+The deploy address is the repository secret `EASYPANEL_DEPLOY_WEBHOOK`. Without it, the workflow publishes and skips the deploy.
 
 LiteLLM's database changes only go forward. The tests start the official release again after our build on one database, so a release that breaks the way back fails.
 
@@ -39,7 +45,7 @@ The chain is the same as for Paperclip: one Fix, one QA verdict on the exact hea
 - **Pick work.** Unresolved errors in the GlitchTip project `litellm`, highest count first, and only those LiteLLM's own code causes. A provider being down or refusing requests is not a defect here. Then a newer release, see above. At most one open pull request in this repository at a time.
 - **Fix.** Clone with `gh repo clone Soatrix/litellm`, follow the steps above, and don't build or test on the Paperclip server. The check `test` on GitHub is the proof.
 - **QA.** The patch check fails without the patch for the right reason, no smoke check was weakened, and nothing private is in the diff.
-- **Release.** Squash merge on a green `test` check and an ACCEPT for that SHA. Then confirm the `publish` job passed and report the image name. Nobody but the Founder puts an image live, until the Founder says otherwise. Resolve the GlitchTip issue once the image is live and quiet.
+- **Release.** Squash merge on a green `test` check and an ACCEPT for that SHA. This puts the image live. Confirm the `publish` job passed, then on the next wake that `https://inference.soatrix.com/health/readiness` says `healthy`, and report the image name. If it isn't healthy 10 minutes after the deploy, open a revert and tell the Founder which numbered image to go back to. Resolve the GlitchTip issue once the image is live and the error stays away for 24 hours.
 
 ## The request queue
 
