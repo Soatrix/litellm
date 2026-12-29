@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Soatrix <soatrix@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:16:10 +1300
+Subject: [PATCH] Yield to fallback on first refusal
+
+---
+ litellm/llms/custom_httpx/queue_store.py   | 14 +++++--
+ litellm/llms/custom_httpx/request_queue.py | 49 +++++++++++++++-------
+ 2 files changed, 45 insertions(+), 18 deletions(-)
+
+diff --git a/litellm/llms/custom_httpx/queue_store.py b/litellm/llms/custom_httpx/queue_store.py
+index d7426cb..390c8f9 100644
+--- a/litellm/llms/custom_httpx/queue_store.py
++++ b/litellm/llms/custom_httpx/queue_store.py
+@@ -39,6 +39,10 @@ class Reservation:
+                    uuid.uuid4().hex, time.time())
+ 
+ 
++class CoolingDown(Exception):
++    """The router can use a different deployment while this one is paused."""
++
++
+ class Store:
+     def __init__(self, path):
+         self.path = path
+@@ -82,12 +86,16 @@ class Store:
+             await asyncio.sleep(LEASE / 3)
+             await asyncio.to_thread(self.update, r)
+ 
+-    def poll(self, key, session, model, position, interval, reservation):
++    def poll(self, key, session, model, position, interval, reservation, yield_on_pause=False):
+         with self.transaction() as db:
+             now = time.time()
+             db.execute("DELETE FROM waiting WHERE expires < ?", (now,))
+             db.execute("DELETE FROM served WHERE stamp < ?", (now - 3600,))
+             db.execute("DELETE FROM slots WHERE available <= ?", (now,))
++            if yield_on_pause:
++                paused = db.execute("SELECT available FROM slots WHERE k=?", (model,)).fetchone()
++                if paused:
++                    raise CoolingDown(paused[0] - now)
+             db.execute("INSERT OR REPLACE INTO waiting VALUES (?,?,?,?,?)",
+                        (key, session, model, position, now + 5))
+             slot = db.execute("SELECT available FROM slots WHERE k='*'").fetchone()
+@@ -120,14 +128,14 @@ class Store:
+                           DO UPDATE SET available=max(available, excluded.available)""",
+                        (digest(model.encode()), time.time() + seconds))
+ 
+-    async def acquire(self, session, model, deadline, interval, reservation):
++    async def acquire(self, session, model, deadline, interval, reservation, yield_on_pause=False):
+         key = uuid.uuid4().hex
+         position = reservation.position if reservation else time.time()
+         granted = False
+         try:
+             while time.monotonic() < deadline:
+                 delay = await asyncio.to_thread(self.poll, key, digest(session.encode()), digest(model.encode()),
+-                                                position, interval, reservation)
++                                                position, interval, reservation, yield_on_pause)
+                 if not delay:
+                     granted = True
+                     return time.monotonic() < deadline
+diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
+index 5429114..e472d29 100644
+--- a/litellm/llms/custom_httpx/request_queue.py
++++ b/litellm/llms/custom_httpx/request_queue.py
+@@ -33,7 +33,7 @@ from typing import Final
+ 
+ import httpx
+ from litellm.llms.custom_httpx.provider_policy import Ineligible, Ledger, demand, exhausted, read_policy, reset_seconds
+-from litellm.llms.custom_httpx.queue_store import Reservation, Store
++from litellm.llms.custom_httpx.queue_store import CoolingDown, Reservation, Store
+ from starlette.types import ASGIApp, Message, Receive, Scope, Send
+ 
+ LOG: Final = logging.getLogger("litellm.request_queue")
+@@ -78,6 +78,7 @@ class Ticket:
+     model: str
+     go: "asyncio.Future[bool]"
+     sent: float = 0.0
++    yield_on_pause: bool = False
+ 
+ 
+ @dataclass
+@@ -122,12 +123,12 @@ class RequestQueue:
+     def model(self, name: str) -> ModelState:
+         return self.models.setdefault(name, ModelState())
+ 
+-    async def turn(self, session: str, model: str, deadline: float) -> Ticket | None:
++    async def turn(self, session: str, model: str, deadline: float, yield_on_pause: bool = False) -> Ticket | None:
+         """Wait for a slot. None when the model is out or the time is up."""
+         now: Final = time.monotonic()
+-        if self.model(model).is_out(now) or now >= deadline:
++        if self.model(model).is_out(now) or now >= deadline or (yield_on_pause and not self.model(model).is_open(now)):
+             return None
+-        ticket: Final = Ticket(session, model, asyncio.get_running_loop().create_future())
++        ticket: Final = Ticket(session, model, asyncio.get_running_loop().create_future(), yield_on_pause=yield_on_pause)
+         self.sessions.setdefault(session, now)
+         self.waiting.append(ticket)
+         if self.pump is None or self.pump.done():
+@@ -157,7 +158,8 @@ class RequestQueue:
+             await asyncio.sleep(0.05)
+ 
+     def release(self, now: float) -> None:
+-        for ticket in [t for t in self.waiting if self.model(t.model).is_out(now)]:
++        for ticket in [t for t in self.waiting if self.model(t.model).is_out(now)
++                       or (t.yield_on_pause and not self.model(t.model).is_open(now))]:
+             self.waiting.remove(ticket)
+             if not ticket.go.done():
+                 ticket.go.set_result(False)
+@@ -263,7 +265,8 @@ def refusal(request: httpx.Request, message: str) -> httpx.Response:
+ 
+ 
+ class QueueTransport(httpx.AsyncBaseTransport):
+-    def __init__(self, inner: httpx.AsyncBaseTransport, queue: RequestQueue) -> None:
++    def __init__(self, inner: httpx.AsyncBaseTransport, queue: RequestQueue, *, routed: bool = False) -> None:
++        self.routed = routed
+         self.inner = inner
+         self.queue = queue
+ 
+@@ -275,7 +278,9 @@ class QueueTransport(httpx.AsyncBaseTransport):
+             if request.url.path.rstrip("/").endswith(QUEUED_PATHS):
+                 return await self.managed(request)
+             return await self.inner.handle_async_request(request)
+-        if request.method != "POST" or request.url.host not in self.queue.hosts:
++        if request.method != "POST" or (self.routed and not request.url.path.rstrip("/").endswith(QUEUED_PATHS)):
++            return await self.inner.handle_async_request(request)
++        if request.url.host not in self.queue.hosts:
+             return await self.inner.handle_async_request(request)
+         try:
+             model: Final = str(json.loads(await request.aread()).get("model", ""))
+@@ -283,20 +288,32 @@ class QueueTransport(httpx.AsyncBaseTransport):
+             return await self.inner.handle_async_request(request)
+         outer = CURRENT.get()
+         entry: Final = outer or Entry("litellm itself", self.queue.deadline())
++        def fallback(until):
++            entry.retry_at = until if entry.retry_at is None else min(entry.retry_at, until)
++            return refusal(request, f"Too Many Requests: {model} is refused by the provider or the queue is full")
++
++        if self.routed:
++            key = (request.url.host, model)
++            if key in entry.attempted:
++                return refusal(request, "Too Many Requests: deployment already refused this pass")
+         while True:
+-            ticket = await self.queue.turn(entry.session, model, entry.deadline)
++            ticket = await self.queue.turn(entry.session, model, entry.deadline, self.routed)
+             if ticket is None:
+                 until = max(self.queue.model(model).until, time.monotonic())
+-                if outer is None and entry.deadline == math.inf:
++                if not self.routed and outer is None and entry.deadline == math.inf:
+                     # No enclosing proxy middleware can requeue a synthetic refusal.
+                     await asyncio.sleep(max(1.0, until - time.monotonic()))
+                     continue
+-                entry.retry_at = until if entry.retry_at is None else min(entry.retry_at, until)
+-                return refusal(request, f"Too Many Requests: {model} is refused by the provider or the queue is full")
++                return fallback(until)
+             try:
+                 store = self.queue.store
+                 if store:
+-                    if not await store.acquire(entry.session, model, entry.deadline, 60 / self.queue.per_minute, entry.reservation):
++                    try:
++                        obtained = await store.acquire(entry.session, model, entry.deadline,
++                                                       60 / self.queue.per_minute, entry.reservation, self.routed)
++                    except CoolingDown as paused:
++                        return fallback(time.monotonic() + paused.args[0])
++                    if not obtained:
+                         entry.retry_at = time.monotonic()
+                         return refusal(request, "Rate limit queue: waited too long.")
+                     ticket.sent = time.monotonic()
+@@ -323,7 +340,9 @@ class QueueTransport(httpx.AsyncBaseTransport):
+             finally:
+                 self.queue.finished(ticket)
+             await response.aclose()
+-
++            if self.routed:
++                entry.attempted.add((request.url.host, model))
++                return fallback(self.queue.model(model).until)
+ 
+     async def managed(self, request):
+         host = request.url.host
+@@ -437,14 +456,14 @@ class ProviderClient(httpx.AsyncClient):
+ 
+ 
+ def client_class():
+-    return ProviderClient if os.environ.get("LITELLM_QUEUE_PROVIDERS") else httpx.AsyncClient
++    return ProviderClient if get_queue() is not None else httpx.AsyncClient
+ 
+ 
+ def with_queue(transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncBaseTransport | None:
+     queue: Final = get_queue()
+     if queue is None or isinstance(transport, QueueTransport):
+         return transport
+-    return QueueTransport(transport or httpx.AsyncHTTPTransport(), queue)
++    return QueueTransport(transport or httpx.AsyncHTTPTransport(), queue, routed=True)
+ 
+ 
+ async def read_body(receive: Receive) -> bytes | None:

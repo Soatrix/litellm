@@ -34,13 +34,13 @@ def docker(*args: str, check: bool = True) -> str:
     return done.stdout.strip()
 
 
-def call(url: str, body: dict | None = None, key: str = "") -> tuple[int, str]:
+def call(url: str, body: dict | None = None, key: str = "", timeout: int = 200) -> tuple[int, str]:
     headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
     request = urllib.request.Request(url, json.dumps(body).encode() if body is not None else None, headers)
     try:
-        with OPENER.open(request, timeout=200) as response:
+        with OPENER.open(request, timeout=timeout) as response:
             return response.status, response.read().decode()
     except urllib.error.HTTPError as error:
         return error.code, error.read().decode()
@@ -79,14 +79,15 @@ def wait_for_database() -> None:
     raise RuntimeError("the test database did not start")
 
 
-def start_proxy(image: str) -> str:
+def start_proxy(image: str, policy: dict | None = None) -> str:
     docker("rm", "-f", f"{RUN}-proxy", check=False)
     docker(
         "run", "-d", "--name", f"{RUN}-proxy", "--network", RUN, "-p", "127.0.0.1::4000",
         "-v", f"{HERE / 'litellm-settings.yaml'}:/config.yaml:ro",
         "-e", f"LITELLM_MASTER_KEY={MASTER}", "-e", "LITELLM_SALT_KEY=smoke-salt",
         "-e", "DATABASE_URL=postgresql://postgres@db:5432/postgres",
-        "-e", "SENTRY_DSN=http://smoke@fake:9000/5", "-e", "LITELLM_QUEUE_HOSTS=fake",
+        "-e", "SENTRY_DSN=http://smoke@fake:9000/5", "-e", "LITELLM_QUEUE_HOSTS=fake,busy",
+        *(["-e", f"LITELLM_QUEUE_PROVIDERS={json.dumps(policy)}"] if policy else []),
         image, "--config", "/config.yaml", "--port", "4000",
     )  # fmt: skip
     url = port_of(f"{RUN}-proxy", 4000)
@@ -104,9 +105,9 @@ def start_proxy(image: str) -> str:
     raise RuntimeError("LiteLLM did not become ready:\n" + proxy_log())
 
 
-def messages(url: str, key: str, model: str, **extra: object) -> tuple[int, str]:
+def messages(url: str, key: str, model: str, *, timeout: int = 200, **extra: object) -> tuple[int, str]:
     body = {"model": model, "max_tokens": 200, "messages": [{"role": "user", "content": PRIVATE_TEXT}], **extra}
-    return call(f"{url}/v1/messages", body, key)
+    return call(f"{url}/v1/messages", body, key, timeout=timeout)
 
 
 def answers(url: str, key: str) -> None:
@@ -199,6 +200,25 @@ def saturation_recovers(url: str, key: str, fake: str) -> None:
            (status, text[:400], sends))
 
 
+def provider_switch(url: str, key: str, fake: str, image: str | None = None) -> None:
+    models = {"busy": "smoke/overloaded", "alternate": "smoke-recovery"}
+    policy = {host: {"rpm": 120, "free_only": True, "models": {name: {"context": 8192, "output": 200}}}
+              for host, name in models.items()}
+    if image:
+        url = start_proxy(image, policy)
+    before = len(json.loads(call(f"{fake}/seen")[1])["models"])
+    try:
+        status, text = messages(url, key, "queue-origin", timeout=40, stream=True)
+    except TimeoutError:
+        status, text = 0, "timeout before cooldown expired"
+    sends = json.loads(call(f"{fake}/seen")[1])["models"][before:]
+    if status != 200 or "message_stop" not in text or sends != list(models.values()):
+        log = proxy_log()
+        diagnostic = [line.split("queue: ", 1)[1][:100] for line in log.splitlines() if "queue: " in line]
+        raise AssertionError((status, sends[:10], diagnostic[-4:], text[:180]))
+    print("Observed provider sends", sends, flush=True)
+
+
 def reports_errors(url: str, key: str, fake: str, release: str) -> None:
     status, _ = messages(url, key, "soatrix-dead")
     expect(status >= 500, status)
@@ -234,7 +254,8 @@ def main() -> int:
             "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "postgres:16-alpine",
         )  # fmt: skip
         docker(
-            "run", "-d", "--name", f"{RUN}-fake", "--network", RUN, "--network-alias", "fake", "-p", "127.0.0.1::9000",
+            "run", "-d", "--name", f"{RUN}-fake", "--network", RUN, "--network-alias", "fake",
+            "--network-alias", "busy", "--network-alias", "alternate", "-p", "127.0.0.1::9000",
             "-v", f"{HERE / 'fake_services.py'}:/fake.py:ro", "--entrypoint", "python", args.base, "/fake.py",
         )  # fmt: skip
         wait_for_database()
@@ -251,6 +272,8 @@ def main() -> int:
         check("errors reach GlitchTip, named by build, without prompts or keys", lambda: reports_errors(new, key, fake, release))
         if args.claude:
             check("Claude Code reads a file and answers through it", lambda: agent_run(new, key, args.claude))
+        check("default queue yields on first 429", lambda: provider_switch(new, key, fake))
+        check("provider policy switches hosts once and streams to completion", lambda: provider_switch(new, key, fake, args.image))
         back = start_proxy(args.base)
         check("switching back to the official image works", lambda: answers(back, key))
     except RuntimeError as error:

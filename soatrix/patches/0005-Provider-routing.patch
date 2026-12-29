@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Soatrix <soatrix@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:07:34 +1300
+Subject: [PATCH] Provider routing
+
+---
+ litellm/llms/custom_httpx/http_handler.py  |   6 +-
+ litellm/llms/custom_httpx/request_queue.py | 149 ++++++++++++++++++++-
+ litellm/llms/openai/common_utils.py        |   4 +-
+ 3 files changed, 154 insertions(+), 5 deletions(-)
+
+diff --git a/litellm/llms/custom_httpx/http_handler.py b/litellm/llms/custom_httpx/http_handler.py
+index e97e7d7..ce6a994 100644
+--- a/litellm/llms/custom_httpx/http_handler.py
++++ b/litellm/llms/custom_httpx/http_handler.py
+@@ -878,8 +878,10 @@ class AsyncHTTPHandler:
+         ssl_verify: VerifyTypes | None = None,
+         shared_session: Optional["ClientSession"] = None,
+     ) -> httpx.AsyncClient:
++        from litellm.llms.custom_httpx.request_queue import client_class
++
+         if self.transport is not None:
+-            return httpx.AsyncClient(
++            return client_class()(
+                 transport=self.transport,
+                 event_hooks=event_hooks,
+                 timeout=timeout if timeout is not None else _DEFAULT_TIMEOUT,
+@@ -915,7 +917,7 @@ class AsyncHTTPHandler:
+         default_headers: Final = get_default_headers()
+         trust_env: Final = not (replaces_aiohttp and _aiohttp_env_proxies_disabled())
+ 
+-        return httpx.AsyncClient(
++        return client_class()(
+             transport=transport,
+             mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(
+                 transport, verify=ssl_config, cert=cert, http2=use_http2, limits=limits
+diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
+index 48b0ccc..5429114 100644
+--- a/litellm/llms/custom_httpx/request_queue.py
++++ b/litellm/llms/custom_httpx/request_queue.py
+@@ -32,6 +32,7 @@ from functools import lru_cache
+ from typing import Final
+ 
+ import httpx
++from litellm.llms.custom_httpx.provider_policy import Ineligible, Ledger, demand, exhausted, read_policy, reset_seconds
+ from litellm.llms.custom_httpx.queue_store import Reservation, Store
+ from starlette.types import ASGIApp, Message, Receive, Scope, Send
+ 
+@@ -62,6 +63,10 @@ class Entry:
+     deadline: float
+     retry_at: float | None = None
+     accepted: bool = False
++    dispatching: bool = False
++    expects_tools: bool = False
++    expects_images: bool = False
++    attempted: set[tuple[str, str]] = field(default_factory=set)
+     reservation: Reservation | None = None
+ 
+ 
+@@ -108,6 +113,9 @@ class RequestQueue:
+     longest_wait: float = 0.0
+     pump: "asyncio.Task[None] | None" = None
+ 
++    providers: dict = field(default_factory=dict)
++    ledger: Ledger | None = None
++
+     def deadline(self) -> float:
+         return time.monotonic() + self.max_wait if self.max_wait else math.inf
+ 
+@@ -208,6 +216,9 @@ CURRENT: Final[contextvars.ContextVar[Entry | None]] = contextvars.ContextVar("l
+ @lru_cache(maxsize=1)
+ def get_queue() -> RequestQueue | None:
+     per_minute: Final = float(os.environ.get("LITELLM_QUEUE_PER_MINUTE") or 0)
++    policy = os.environ.get("LITELLM_QUEUE_PROVIDERS")
++    if policy and not per_minute:
++        raise ValueError("Provider policy requires the queue to be enabled")
+     if per_minute == 0:
+         return None
+     hosts: Final = os.environ.get("LITELLM_QUEUE_HOSTS") or "integrate.api.nvidia.com"
+@@ -216,8 +227,14 @@ def get_queue() -> RequestQueue | None:
+         raise ValueError("Queue rate and maximum wait must be finite and non-negative")
+     LOG.warning("queue: on, %.0f requests a minute to %s", per_minute, hosts)
+     path = os.environ.get("LITELLM_QUEUE_DB")
+-    return RequestQueue(per_minute, max_wait, frozenset(host.strip() for host in hosts.split(",")),
++    root = RequestQueue(per_minute, max_wait, frozenset(host.strip() for host in hosts.split(",")),
+                         store=Store(path) if path else None)
++    if policy:
++        root.ledger = Ledger(path)
++        for host, settings in read_policy(policy).items():
++            root.providers[host] = (settings, RequestQueue(settings["rpm"], max_wait, frozenset({host})))
++        LOG.warning("queue: independent provider policies active for %d hosts", len(root.providers))
++    return root
+ 
+ 
+ def stated_wait(headers: Mapping[str, str], body: bytes) -> float:
+@@ -254,6 +271,10 @@ class QueueTransport(httpx.AsyncBaseTransport):
+         await self.inner.aclose()
+ 
+     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
++        if self.queue.providers and request.method == "POST":
++            if request.url.path.rstrip("/").endswith(QUEUED_PATHS):
++                return await self.managed(request)
++            return await self.inner.handle_async_request(request)
+         if request.method != "POST" or request.url.host not in self.queue.hosts:
+             return await self.inner.handle_async_request(request)
+         try:
+@@ -304,9 +325,124 @@ class QueueTransport(httpx.AsyncBaseTransport):
+             await response.aclose()
+ 
+ 
++    async def managed(self, request):
++        host = request.url.host
++        entry = CURRENT.get()
++        if entry is None:
++            entry = Entry("direct", self.queue.deadline())
++        try:
++            if host not in self.queue.providers:
++                raise Ineligible("unlisted provider")
++            settings, queue = self.queue.providers[host]
++            raw = await request.aread()
++            try:
++                body = json.loads(raw)
++            except ValueError:
++                raise Ineligible("invalid JSON") from None
++            if not isinstance(body, dict):
++                raise Ineligible("invalid request")
++            cost = demand(host, settings, body, len(raw))
++            model = body["model"]
++            rule = settings["models"][model]
++            if entry.expects_tools and (not rule.get("tools") or not body.get("tools")):
++                raise Ineligible("tool definitions lost or unsupported")
++            if entry.expects_images:
++                images = any(isinstance(m.get("content"), list) and
++                             any(part.get("type") == "image_url" for part in m["content"])
++                             for m in body["messages"])
++                if not rule.get("vision") or not images:
++                    raise Ineligible("image lost or unsupported")
++        except Ineligible as exc:
++            LOG.warning("queue: skipped provider candidate (%s)", exc)
++            if entry.retry_at is not None:
++                return refusal(request, "Too Many Requests: waiting for an eligible provider")
++            return httpx.Response(400, request=request, headers={"x-should-retry": "false"},
++                                  json={"error": {"type": "invalid_request_error", "message": str(exc)}})
++
++        def busy(delay):
++            wake = time.monotonic() + max(1, delay)
++            entry.retry_at = min(entry.retry_at or wake, wake)
++            return refusal(request, "Too Many Requests: temporary provider capacity limit")
++
++        if entry.accepted or entry.dispatching or (host, model) in entry.attempted:
++            if entry.retry_at is not None and not entry.accepted:
++                return refusal(request, "Too Many Requests: route already tried")
++            return httpx.Response(409, request=request, headers={"x-should-retry": "false"},
++                                  json={"error": {"message": "Duplicate or uncertain provider request"}})
++        entry.attempted.add((host, model))
++        state = queue.model(model)
++        now = time.monotonic()
++        if not state.is_open(now):
++            return busy(state.until - now)
++        if queue.waiting or queue.next_slot > now:
++            return busy(queue.next_slot - now)
++        entry.dispatching = True
++        ticket = None
++        try:
++            ticket = await queue.turn(entry.session, model, entry.deadline)
++            if ticket is None:
++                return busy(state.until - time.monotonic())
++            ledger = self.queue.ledger
++            delay, remaining = await asyncio.to_thread(ledger.reserve, host, settings, model, cost)
++            LOG.info("queue: host=%s model=%s waiting=%d delay=%.2f remaining_before=%s",
++                     host, model, len(queue.waiting), delay, remaining)
++            if delay:
++                return busy(delay)
++            if entry.reservation:
++                await asyncio.to_thread(self.queue.store.update, entry.reservation, "sent")
++            ticket.sent = time.monotonic()
++            entry.accepted = True
++            response = await self.inner.handle_async_request(request)
++            entry.accepted = response.is_success
++            reset = exhausted(response.headers, time.time())
++            if response.status_code != 429:
++                queue.answered(ticket)
++                if reset:
++                    await asyncio.to_thread(ledger.pause, host, model, reset)
++                LOG.info("queue: host=%s model=%s status=%d reset=%.1f", host, model, response.status_code, reset)
++                return response
++            data = await response.aread()
++            await response.aclose()
++            reset = max(reset, stated_wait(response.headers, data),
++                        reset_seconds(response.headers.get("x-ratelimit-reset", ""), time.time()))
++            permanent_check = data
++            if reset:
++                permanent_check = re.sub(rb"daily (?:limit|quota)|requests per day", b"", data, flags=re.I)
++            if PERMANENT.search(permanent_check):
++                queue.answered(ticket)
++                headers = httpx.Headers(response.headers)
++                for name in ("content-length", "content-encoding", "transfer-encoding"):
++                    headers.pop(name, None)
++                return httpx.Response(429, headers=headers, content=data, request=request)
++            queue.refused(ticket, reset)
++            pause = max(1, state.until - time.monotonic())
++            await asyncio.to_thread(ledger.pause, host, model, pause)
++            if entry.reservation and not entry.accepted:
++                await asyncio.to_thread(self.queue.store.update, entry.reservation, "pending")
++            return busy(pause)
++        finally:
++            entry.dispatching = False
++            if ticket is not None:
++                queue.finished(ticket)
++
++
++class ProviderClient(httpx.AsyncClient):
++    """Apply policy after proxy mount selection. The original client still owns its transports."""
++
++    def _transport_for_url(self, url):
++        inner = super()._transport_for_url(url)
++        if isinstance(inner, QueueTransport):
++            return inner
++        return with_queue(inner)
++
++
++def client_class():
++    return ProviderClient if os.environ.get("LITELLM_QUEUE_PROVIDERS") else httpx.AsyncClient
++
++
+ def with_queue(transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncBaseTransport | None:
+     queue: Final = get_queue()
+-    if queue is None:
++    if queue is None or isinstance(transport, QueueTransport):
+         return transport
+     return QueueTransport(transport or httpx.AsyncHTTPTransport(), queue)
+ 
+@@ -410,6 +546,14 @@ class QueueMiddleware:
+                 await asyncio.to_thread(get_queue().store.update, entry.reservation, "closed")
+             await send(message)
+ 
++        if (root := get_queue()) and root.providers:
++            try:
++                original = json.loads(body)
++            except ValueError:
++                original = None
++            if isinstance(original, dict):
++                entry.expects_tools = bool(original.get("tools"))
++                entry.expects_images = bool(re.search(rb'"type"\s*:\s*"(?:image|image_url|input_image)"', body))
+         CURRENT.set(entry)
+         before: Final = {**scope, "state": dict(scope.get("state") or {})}
+ 
+@@ -417,6 +561,7 @@ class QueueMiddleware:
+         while True:
+             attempt = Attempt(deliver)
+             entry.retry_at = None
++            entry.attempted.clear()
+             await self.app(scope, self.replay(body, left), attempt)
+             if not attempt.held:
+                 return
+diff --git a/litellm/llms/openai/common_utils.py b/litellm/llms/openai/common_utils.py
+index fedc8fe..1acb63a 100644
+--- a/litellm/llms/openai/common_utils.py
++++ b/litellm/llms/openai/common_utils.py
+@@ -640,6 +640,8 @@ class BaseOpenAILLM:
+ 
+             return httpx.AsyncClient(transport=MockOpenAITransport())
+ 
++        from litellm.llms.custom_httpx.request_queue import client_class
++
+         # Get unified SSL configuration
+         ssl_config: Final = get_ssl_configuration()
+         transport: Final = with_queue(
+@@ -650,7 +652,7 @@ class BaseOpenAILLM:
+             )
+         )
+ 
+-        return httpx.AsyncClient(
++        return client_class()(
+             verify=ssl_config,
+             transport=transport,
+             mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(transport, verify=ssl_config, cert=None),
