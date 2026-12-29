@@ -58,7 +58,7 @@ The Soatrix image spaces NVIDIA sends at 30 per minute by default. Local retries
 | `LITELLM_QUEUE_MAX_WAIT` | 0 | Zero or unset removes the queue deadline. A positive number limits queue waits in seconds, excluding an active upstream call |
 | `LITELLM_QUEUE_DB` | unset | Optional absolute SQLite path on a private writable local volume shared by workers on one host |
 
-Remove any previous 150-second override to enable indefinite waiting. Retry-After seconds and HTTP dates take precedence over the default 15, 30 and 60 second provider pauses. The proxy handles temporary 429s on POST routes ending in /messages, /chat/completions, /completions, /embeddings and /responses. Key limits wait, known billing and permanent quota errors pass through. Other HTTP status codes pass through. Waiting ends on client disconnect. No prompts or keys are logged by the queue. Look for `queue:` in LiteLLM logs.
+Remove any previous 150-second override to enable indefinite waiting. Retry-After seconds and HTTP dates take precedence over the default 15, 30 and 60 second provider pauses. The proxy handles temporary 429s on POST routes ending in /messages, /chat/completions, /completions, /embeddings and /responses. If the router returns a final 429 saying no deployments are available for the selected model, the queue honours its stated cooldown before trying the route again. This also works when the response omits the exception name. Key limits wait, known billing and permanent quota errors pass through. Other HTTP status codes pass through. Waiting ends on client disconnect. No prompts or keys are logged by the queue. Look for `queue:` in LiteLLM logs.
 
 ### Rollout and Paperclip
 

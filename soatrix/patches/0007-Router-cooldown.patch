@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Soatrix <soatrix@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 23:11:28 +1300
+Subject: [PATCH] Router cooldown
+
+---
+ litellm/llms/custom_httpx/request_queue.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
+index e472d29..71b0ab4 100644
+--- a/litellm/llms/custom_httpx/request_queue.py
++++ b/litellm/llms/custom_httpx/request_queue.py
+@@ -42,7 +42,9 @@ KEY_LIMIT: Final = re.compile(rb"rate limit exceeded for (api_key|key|user|team|
+ STATED_WAIT: Final = re.compile(rb"try again in (\d+) ?s", re.I)
+ TRANSIENT = re.compile(
+     rb"is refused by the provider or the queue is full|RouterRateLimitError|"
+-    rb"deployments? (?:are )?in cool.?down|"
++    rb"no deployments available for (?:the )?selected model|"
++    rb"deployments? (?:(?:for|of) (?:the )?(?:selected|requested) model )?"
++    rb"(?:(?:are|is) )?(?:currently )?in cool.?down|"
+     rb"too many requests|rate_limit_exceeded|rate_limit_error|requests per minute|tokens per minute", re.I
+ )
+ PERMANENT = re.compile(

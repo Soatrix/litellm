@@ -217,6 +217,12 @@ def provider_switch(url: str, key: str, fake: str, image: str | None = None) -> 
         diagnostic = [line.split("queue: ", 1)[1][:100] for line in log.splitlines() if "queue: " in line]
         raise AssertionError((status, sends[:10], diagnostic[-4:], text[:180]))
     print("Observed provider sends", sends, flush=True)
+    time.sleep(1)
+    status, text = messages(url, key, "queue-origin", timeout=40, stream=True)
+    sends = json.loads(call(f"{fake}/seen")[1])["models"][before:]
+    expect(status == 200 and "message_stop" in text and sends == [*models.values(), models["alternate"]],
+           (status, sends[:10], text[:180]))
+    print("Observed sends after second request during cooldown", sends, flush=True)
 
 
 def reports_errors(url: str, key: str, fake: str, release: str) -> None:
