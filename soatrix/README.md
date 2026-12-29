@@ -49,7 +49,7 @@ The chain is the same as for Paperclip: one Fix, one QA verdict on the exact hea
 
 ## The request queue
 
-The Soatrix image spaces NVIDIA sends at 30 per minute by default. Local retries and fallbacks count. Sessions take turns. After two refusals a cooling model gives the router a chance to use a fallback. If all candidates are busy, the proxy waits and retries before committing a response. No waiting after an error is possible once streaming has started.
+The Soatrix image spaces NVIDIA sends at 30 per minute by default. Local retries and fallbacks count. Sessions take turns. The first temporary provider 429 hands control back to the router immediately. Retries during cooldown skip that model, including pauses recorded by another worker. This applies with or without the optional provider policy. If all candidates are busy, the proxy waits and retries before committing a response. No waiting after an error is possible once streaming has started.
 
 | Environment variable | Default | Behaviour |
 |---|---|---|
@@ -70,7 +70,7 @@ Remove any previous 150-second override to enable indefinite waiting. Retry-Afte
 
 ### Optional per-provider queues
 
-Leave `LITELLM_QUEUE_PROVIDERS` unset for the existing queue. To enable the policy, supply JSON or an absolute path to a read-only JSON file and restart with a positive `LITELLM_QUEUE_PER_MINUTE`. The policy replaces the host list and individual host rates replace the global rate. Keep the existing fallback order in LiteLLM. Drain, unset this variable and restart to roll back.
+Leave `LITELLM_QUEUE_PROVIDERS` unset for the default queue with first-refusal failover. To enable the policy, supply JSON or an absolute path to a read-only JSON file and restart with a positive `LITELLM_QUEUE_PER_MINUTE`. The policy replaces the host list and individual host rates replace the global rate. Keep the existing fallback order in LiteLLM. Drain, unset this variable and restart to roll back.
 
 1. Copy [providers.example.json](providers.example.json) and review **every** deployment behind each alias. Values are illustrative operating limits. Add each exact outbound host and JSON model ID, including all fallback targets. Two aliases using the same host and ID share capacity. Only enable on a chat gateway using the patched asynchronous HTTP clients. Other transports, provider-specific paths, synchronous SDKs and external account usage are outside this policy.
 2. Disable paid overages at each provider first. `free_only` records operator approval. The proxy cannot verify an account plan or guarantee a zero invoice. Use only verified free IDs. OpenRouter requires a `:free` suffix or `openrouter/free`. Do not put paid credentials or account IDs here. Leave tools, parallel calls and vision off unless verified. Use text-only routes for metered traffic where image costs cannot be bounded.

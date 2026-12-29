@@ -86,7 +86,7 @@ def start_proxy(image: str, policy: dict | None = None) -> str:
         "-v", f"{HERE / 'litellm-settings.yaml'}:/config.yaml:ro",
         "-e", f"LITELLM_MASTER_KEY={MASTER}", "-e", "LITELLM_SALT_KEY=smoke-salt",
         "-e", "DATABASE_URL=postgresql://postgres@db:5432/postgres",
-        "-e", "SENTRY_DSN=http://smoke@fake:9000/5", "-e", "LITELLM_QUEUE_HOSTS=fake",
+        "-e", "SENTRY_DSN=http://smoke@fake:9000/5", "-e", "LITELLM_QUEUE_HOSTS=fake,busy",
         *(["-e", f"LITELLM_QUEUE_PROVIDERS={json.dumps(policy)}"] if policy else []),
         image, "--config", "/config.yaml", "--port", "4000",
     )  # fmt: skip
@@ -200,13 +200,15 @@ def saturation_recovers(url: str, key: str, fake: str) -> None:
            (status, text[:400], sends))
 
 
-def provider_switch(image: str, key: str, fake: str) -> None:
+def provider_switch(url: str, key: str, fake: str, image: str | None = None) -> None:
     models = {"busy": "smoke/overloaded", "alternate": "smoke-recovery"}
     policy = {host: {"rpm": 120, "free_only": True, "models": {name: {"context": 8192, "output": 200}}}
               for host, name in models.items()}
-    url = start_proxy(image, policy)
+    if image:
+        url = start_proxy(image, policy)
+    before = len(json.loads(call(f"{fake}/seen")[1])["models"])
     status, text = messages(url, key, "queue-origin", stream=True)
-    sends = [m for m in json.loads(call(f"{fake}/seen")[1])["models"] if m in models.values()]
+    sends = [m for m in json.loads(call(f"{fake}/seen")[1])["models"][before:] if m in models.values()]
     expect(status == 200 and "message_stop" in text and sends == list(models.values()),
            (status, text[:400], sends))
 
@@ -264,7 +266,8 @@ def main() -> int:
         check("errors reach GlitchTip, named by build, without prompts or keys", lambda: reports_errors(new, key, fake, release))
         if args.claude:
             check("Claude Code reads a file and answers through it", lambda: agent_run(new, key, args.claude))
-        check("provider 429 switches hosts once and streams to completion", lambda: provider_switch(args.image, key, fake))
+        check("default queue yields on first 429", lambda: provider_switch(new, key, fake))
+        check("provider policy switches hosts once and streams to completion", lambda: provider_switch(new, key, fake, args.image))
         back = start_proxy(args.base)
         check("switching back to the official image works", lambda: answers(back, key))
     except RuntimeError as error:
