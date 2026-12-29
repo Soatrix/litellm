@@ -192,6 +192,13 @@ def refusal_waits(url: str, key: str, fake: str) -> None:
     expect(status == 200 and "message_stop" in text and len(sends) == 2, (status, text[:400], len(sends)))
 
 
+def saturation_recovers(url: str, key: str, fake: str) -> None:
+    status, text = messages(url, key, "soatrix-saturated", stream=True)
+    sends = [m for m in json.loads(call(f"{fake}/seen")[1])["models"] if "saturated-" in m]
+    expect(status == 200 and "message_stop" in text and len(sends) == 5 and len(set(sends)) == 2,
+           (status, text[:400], sends))
+
+
 def reports_errors(url: str, key: str, fake: str, release: str) -> None:
     status, _ = messages(url, key, "soatrix-dead")
     expect(status >= 500, status)
@@ -240,6 +247,7 @@ def main() -> int:
         check("a failing model falls back", lambda: falls_back(new, key))
         check("requests over a key's per-minute limit wait", lambda: key_limit_waits(new))
         check("a request NVIDIA refuses is sent again after a pause", lambda: refusal_waits(new, key, fake))
+        check("primary and fallback both saturate then recover", lambda: saturation_recovers(new, key, fake))
         check("errors reach GlitchTip, named by build, without prompts or keys", lambda: reports_errors(new, key, fake, release))
         if args.claude:
             check("Claude Code reads a file and answers through it", lambda: agent_run(new, key, args.claude))

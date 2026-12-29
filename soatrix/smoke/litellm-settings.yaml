@@ -7,11 +7,15 @@ model_list:
     litellm_params: {model: nvidia_nim/smoke/broken-dead, api_base: "http://fake:9000/v1", api_key: none}
   - model_name: soatrix-flaky
     litellm_params: {model: nvidia_nim/smoke/flaky, api_base: "http://fake:9000/v1", api_key: none}
+  - model_name: soatrix-saturated
+    litellm_params: {model: nvidia_nim/smoke/saturated-primary, api_base: "http://fake:9000/v1", api_key: none}
+  - model_name: soatrix-secondary
+    litellm_params: {model: nvidia_nim/smoke/saturated-secondary, api_base: "http://fake:9000/v1", api_key: none}
 router_settings:
   num_retries: 1
   allowed_fails: 3
   cooldown_time: 5
-  fallbacks: [{"soatrix-reasoning": ["soatrix-coding"]}]
+  fallbacks: [{"soatrix-reasoning": ["soatrix-coding"]}, {"soatrix-saturated": ["soatrix-secondary"]}]
 litellm_settings:
   failure_callback: ["sentry"]
   turn_off_message_logging: true

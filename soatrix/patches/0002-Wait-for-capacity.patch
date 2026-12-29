@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Soatrix <soatrix@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:59:54 +1300
+Subject: [PATCH] Wait for capacity
+
+---
+ litellm/llms/custom_httpx/request_queue.py | 78 ++++++++++++++++++----
+ 1 file changed, 65 insertions(+), 13 deletions(-)
+
+diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
+index 0f3f5da..4c1578b 100644
+--- a/litellm/llms/custom_httpx/request_queue.py
++++ b/litellm/llms/custom_httpx/request_queue.py
+@@ -11,7 +11,7 @@ Two parts share one queue:
+ Settings (environment variables):
+   LITELLM_QUEUE_PER_MINUTE  sends a minute, 0 or unset turns the queue off
+   LITELLM_QUEUE_HOSTS       provider hosts it covers, separated by commas (default integrate.api.nvidia.com)
+-  LITELLM_QUEUE_MAX_WAIT    seconds a request may wait (default 150, clients give up on silence after 300)
++  LITELLM_QUEUE_MAX_WAIT    seconds a request may wait (0 or unset means no queue deadline)
+ 
+ The queue lives in one process, so with several workers each has its own.
+ """
+@@ -20,6 +20,8 @@ import asyncio
+ import contextvars
+ import json
+ import logging
++import math
++from email.utils import parsedate_to_datetime
+ import os
+ import re
+ import time
+@@ -33,9 +35,19 @@ import httpx
+ from starlette.types import ASGIApp, Message, Receive, Scope, Send
+ 
+ LOG: Final = logging.getLogger("litellm.request_queue")
+-QUEUED_PATHS: Final = ("/v1/messages", "/chat/completions", "/v1/responses")
++QUEUED_PATHS: Final = ("/messages", "/chat/completions", "/responses", "/completions", "/embeddings")
+ KEY_LIMIT: Final = re.compile(rb"rate limit exceeded for (api_key|key|user|team|model_per_key)", re.I)
+ STATED_WAIT: Final = re.compile(rb"try again in (\d+) ?s", re.I)
++TRANSIENT = re.compile(
++    rb"is refused by the provider or the queue is full|RouterRateLimitError|"
++    rb"deployments? (?:are )?in cool.?down|"
++    rb"too many requests|rate_limit_exceeded|rate_limit_error|requests per minute|tokens per minute", re.I
++)
++PERMANENT = re.compile(
++    rb"insufficient[_ ]quota|billing|budget|credit[s]? (?:balance|exhausted)|"
++    rb"invalid[_ ]api[_ ]key|authentication[_ ]error|payment required|hard[_ ]limit|"
++    rb"daily (?:limit|quota)|requests per day|context_length_exceeded", re.I
++)
+ KEY_LIMIT_WAIT: Final = 5.0
+ TRIAL_SECONDS: Final = 30.0
+ SESSION_MEMORY: Final = 3600.0
+@@ -48,6 +60,7 @@ class Entry:
+     session: str
+     deadline: float
+     retry_at: float | None = None
++    accepted: bool = False
+ 
+ 
+ @dataclass(eq=False)
+@@ -92,6 +105,9 @@ class RequestQueue:
+     longest_wait: float = 0.0
+     pump: "asyncio.Task[None] | None" = None
+ 
++    def deadline(self) -> float:
++        return time.monotonic() + self.max_wait if self.max_wait else math.inf
++
+     def model(self, name: str) -> ModelState:
+         return self.models.setdefault(name, ModelState())
+ 
+@@ -107,7 +123,7 @@ class RequestQueue:
+             # An empty context keeps the pump from holding on to the request that happened to start it.
+             self.pump = asyncio.get_running_loop().create_task(self.run(), context=contextvars.Context())
+         try:
+-            admitted: Final = await asyncio.wait_for(ticket.go, deadline - now)
++            admitted: Final = await asyncio.wait_for(ticket.go, deadline - now if math.isfinite(deadline) else None)
+         except asyncio.TimeoutError:
+             return None
+         except asyncio.CancelledError:
+@@ -168,7 +184,7 @@ class RequestQueue:
+             return
+         state.refusals += 1
+         state.paused_at = now
+-        state.until = now + (min(stated, 150) or min(15 * 2 ** (state.refusals - 1), 60))
++        state.until = now + (stated or min(15 * 2 ** min(state.refusals - 1, 2), 60))
+         LOG.warning("queue: %s refused, pausing it for %.0f s", ticket.model, state.until - now)
+ 
+     def answered(self, ticket: Ticket) -> None:
+@@ -189,20 +205,30 @@ CURRENT: Final[contextvars.ContextVar[Entry | None]] = contextvars.ContextVar("l
+ @lru_cache(maxsize=1)
+ def get_queue() -> RequestQueue | None:
+     per_minute: Final = float(os.environ.get("LITELLM_QUEUE_PER_MINUTE") or 0)
+-    if per_minute <= 0:
++    if per_minute == 0:
+         return None
+     hosts: Final = os.environ.get("LITELLM_QUEUE_HOSTS") or "integrate.api.nvidia.com"
+-    max_wait: Final = float(os.environ.get("LITELLM_QUEUE_MAX_WAIT") or 150)
++    max_wait: Final = float(os.environ.get("LITELLM_QUEUE_MAX_WAIT") or 0)
++    if per_minute < 0 or max_wait < 0 or not math.isfinite(max_wait) or not math.isfinite(per_minute):
++        raise ValueError("Queue rate and maximum wait must be finite and non-negative")
+     LOG.warning("queue: on, %.0f requests a minute to %s", per_minute, hosts)
+     return RequestQueue(per_minute, max_wait, frozenset(host.strip() for host in hosts.split(",")))
+ 
+ 
+ def stated_wait(headers: Mapping[str, str], body: bytes) -> float:
+     header: Final = headers.get("retry-after", "")
+-    if header.isdigit():
+-        return float(header)
++    if header:
++        try:
++            try:
++                seconds = float(header)
++            except ValueError:
++                seconds = parsedate_to_datetime(header).timestamp() - time.time()
++            if math.isfinite(seconds) and seconds > 0:
++                return seconds
++        except (TypeError, ValueError, OverflowError, OSError):
++            pass
+     found: Final = STATED_WAIT.search(body)
+-    return float(found[1]) if found else 0.0
++    return float(found[1]) if found and len(found[1]) <= 10 else 0.0
+ 
+ 
+ def refusal(request: httpx.Request, message: str) -> httpx.Response:
+@@ -229,19 +255,33 @@ class QueueTransport(httpx.AsyncBaseTransport):
+             model: Final = str(json.loads(await request.aread()).get("model", ""))
+         except (ValueError, AttributeError):
+             return await self.inner.handle_async_request(request)
+-        entry: Final = CURRENT.get() or Entry("litellm itself", time.monotonic() + self.queue.max_wait)
++        outer = CURRENT.get()
++        entry: Final = outer or Entry("litellm itself", self.queue.deadline())
+         while True:
+             ticket = await self.queue.turn(entry.session, model, entry.deadline)
+             if ticket is None:
+                 until = max(self.queue.model(model).until, time.monotonic())
++                if outer is None and entry.deadline == math.inf:
++                    # No enclosing proxy middleware can requeue a synthetic refusal.
++                    await asyncio.sleep(max(1.0, until - time.monotonic()))
++                    continue
+                 entry.retry_at = until if entry.retry_at is None else min(entry.retry_at, until)
+                 return refusal(request, f"Too Many Requests: {model} is refused by the provider or the queue is full")
+             try:
+                 response = await self.inner.handle_async_request(request)
+                 if response.status_code != 429:
++                    if response.is_success:
++                        entry.accepted = True
+                     self.queue.answered(ticket)
+                     return response
+                 body = await response.aread()
++                if PERMANENT.search(body):
++                    self.queue.answered(ticket)
++                    # aread consumed the original stream. Return a readable transport response.
++                    headers = httpx.Headers(response.headers)
++                    for key in ("content-encoding", "content-length", "transfer-encoding"):
++                        headers.pop(key, None)
++                    return httpx.Response(429, headers=headers, content=body)
+                 self.queue.refused(ticket, stated_wait(response.headers, body))
+             finally:
+                 self.queue.finished(ticket)
+@@ -330,10 +370,11 @@ class QueueMiddleware:
+     ) -> None:
+         headers: Final = {k.lower(): v.decode("latin-1") for k, v in scope["headers"]}
+         session: Final = headers.get(b"x-claude-code-session-id") or f"request {id(scope)}"
+-        entry: Final = Entry(session, time.monotonic() + queue.max_wait)
++        entry: Final = Entry(session, queue.deadline())
+         CURRENT.set(entry)
+         before: Final = {**scope, "state": dict(scope.get("state") or {})}
+ 
++        retries = 0
+         while True:
+             attempt = Attempt(send)
+             entry.retry_at = None
+@@ -341,6 +382,13 @@ class QueueMiddleware:
+             if not attempt.held:
+                 return
+             wait = self.wait_before_retry(entry, attempt.body)
++            if wait is not None:
++                headers_out = httpx.Headers(attempt.held[0].get("headers", []))
++                wait = max(wait, stated_wait(headers_out, attempt.body))
++                if entry.retry_at is None and not KEY_LIMIT.search(attempt.body):
++                    wait = max(wait, min(60, 2 ** min(retries, 6)))
++                retries += 1
++                LOG.info("queue: requeue after temporary 429, attempt %d, delay %.1fs", retries, wait)
+             if wait is None:
+                 for message in attempt.held:
+                     await send(message)
+@@ -366,14 +414,18 @@ class QueueMiddleware:
+ 
+     @staticmethod
+     def wait_before_retry(entry: Entry, body: bytes) -> float | None:
++        if entry.accepted or PERMANENT.search(body):
++            return None
+         if entry.retry_at is not None:
+             return max(entry.retry_at - time.monotonic(), 1.0)
+-        return KEY_LIMIT_WAIT if KEY_LIMIT.search(body) else None
++        if KEY_LIMIT.search(body):
++            return KEY_LIMIT_WAIT
++        return 1.0 if TRANSIENT.search(body) else None
+ 
+     @staticmethod
+     async def hand_back(send: Send) -> None:
+         """Claude Code sends a request again by itself, but it drops a connection that is silent for 5 minutes."""
+-        message: Final = "Rate limit queue: waited too long. Try again in 60 seconds."
++        message: Final = "Rate limit queue: waited too long. Try again in 1 second."
+         body: Final = json.dumps({"type": "error", "error": {"type": "rate_limit_error", "message": message}}).encode()
+         headers: Final = [
+             (b"content-type", b"application/json"),
