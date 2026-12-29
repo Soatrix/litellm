@@ -79,7 +79,7 @@ def wait_for_database() -> None:
     raise RuntimeError("the test database did not start")
 
 
-def start_proxy(image: str) -> str:
+def start_proxy(image: str, policy: dict | None = None) -> str:
     docker("rm", "-f", f"{RUN}-proxy", check=False)
     docker(
         "run", "-d", "--name", f"{RUN}-proxy", "--network", RUN, "-p", "127.0.0.1::4000",
@@ -87,6 +87,7 @@ def start_proxy(image: str) -> str:
         "-e", f"LITELLM_MASTER_KEY={MASTER}", "-e", "LITELLM_SALT_KEY=smoke-salt",
         "-e", "DATABASE_URL=postgresql://postgres@db:5432/postgres",
         "-e", "SENTRY_DSN=http://smoke@fake:9000/5", "-e", "LITELLM_QUEUE_HOSTS=fake",
+        *(["-e", f"LITELLM_QUEUE_PROVIDERS={json.dumps(policy)}"] if policy else []),
         image, "--config", "/config.yaml", "--port", "4000",
     )  # fmt: skip
     url = port_of(f"{RUN}-proxy", 4000)
@@ -199,6 +200,17 @@ def saturation_recovers(url: str, key: str, fake: str) -> None:
            (status, text[:400], sends))
 
 
+def provider_switch(image: str, key: str, fake: str) -> None:
+    models = {"busy": "smoke/overloaded", "alternate": "smoke-recovery"}
+    policy = {host: {"rpm": 120, "free_only": True, "models": {name: {"context": 8192, "output": 200}}}
+              for host, name in models.items()}
+    url = start_proxy(image, policy)
+    status, text = messages(url, key, "queue-origin", stream=True)
+    sends = [m for m in json.loads(call(f"{fake}/seen")[1])["models"] if m in models.values()]
+    expect(status == 200 and "message_stop" in text and sends == list(models.values()),
+           (status, text[:400], sends))
+
+
 def reports_errors(url: str, key: str, fake: str, release: str) -> None:
     status, _ = messages(url, key, "soatrix-dead")
     expect(status >= 500, status)
@@ -234,7 +246,8 @@ def main() -> int:
             "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "postgres:16-alpine",
         )  # fmt: skip
         docker(
-            "run", "-d", "--name", f"{RUN}-fake", "--network", RUN, "--network-alias", "fake", "-p", "127.0.0.1::9000",
+            "run", "-d", "--name", f"{RUN}-fake", "--network", RUN, "--network-alias", "fake",
+            "--network-alias", "busy", "--network-alias", "alternate", "-p", "127.0.0.1::9000",
             "-v", f"{HERE / 'fake_services.py'}:/fake.py:ro", "--entrypoint", "python", args.base, "/fake.py",
         )  # fmt: skip
         wait_for_database()
@@ -251,6 +264,7 @@ def main() -> int:
         check("errors reach GlitchTip, named by build, without prompts or keys", lambda: reports_errors(new, key, fake, release))
         if args.claude:
             check("Claude Code reads a file and answers through it", lambda: agent_run(new, key, args.claude))
+        check("provider 429 switches hosts once and streams to completion", lambda: provider_switch(args.image, key, fake))
         back = start_proxy(args.base)
         check("switching back to the official image works", lambda: answers(back, key))
     except RuntimeError as error:

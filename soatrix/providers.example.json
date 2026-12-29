@@ -1,0 +1,30 @@
+{
+  "integrate.api.nvidia.com": {
+    "free_only": true, "rpm": 30,
+    "models": {
+      "z-ai/glm-5.3-flash": {"context": 65536, "output": 4096, "tools": true},
+      "nvidia/nemotron-3.5-super-vl-120b-a12b": {"context": 65536, "output": 4096, "tools": true}
+    }
+  },
+  "openrouter.ai": {
+    "free_only": true, "rpm": 10, "rpd": 40,
+    "models": {"openrouter/free": {"context": 8192, "output": 1024}}
+  },
+  "api.cloudflare.com": {
+    "free_only": true, "rpm": 10, "units_per_day": 8000,
+    "models": {
+      "@cf/zai-org/glm-4.7-flash": {"context": 32768, "output": 2048, "tools": true, "input_units": 6000, "output_units": 40000}
+    }
+  },
+  "api.z.ai": {
+    "free_only": true, "rpm": 5, "rpd": 100,
+    "models": {"glm-4.7-flash": {"context": 32768, "output": 2048, "tools": true}}
+  },
+  "api.groq.com": {
+    "free_only": true, "rpm": 10,
+    "models": {
+      "openai/gpt-oss-120b": {"context": 32768, "output": 2048, "tools": true, "tpm": 8000, "rpd": 100, "tpd": 200000},
+      "openai/gpt-oss-20b": {"context": 32768, "output": 1024, "tools": true, "tpm": 8000, "rpd": 100, "tpd": 200000}
+    }
+  }
+}

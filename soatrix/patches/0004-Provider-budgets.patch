@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Soatrix <soatrix@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 19:04:36 +1300
+Subject: [PATCH] Provider budgets
+
+---
+ litellm/llms/custom_httpx/provider_policy.py | 215 +++++++++++++++++++
+ 1 file changed, 215 insertions(+)
+ create mode 100644 litellm/llms/custom_httpx/provider_policy.py
+
+diff --git a/litellm/llms/custom_httpx/provider_policy.py b/litellm/llms/custom_httpx/provider_policy.py
+new file mode 100644
+index 0000000..c1ba868
+--- /dev/null
++++ b/litellm/llms/custom_httpx/provider_policy.py
+@@ -0,0 +1,215 @@
++"""Opt-in outbound chat policy. All counters are reservations, never invoices."""
++
++import json
++import math
++import re
++import sqlite3
++import threading
++import time
++from dataclasses import dataclass
++from datetime import datetime
++from email.utils import parsedate_to_datetime
++from pathlib import Path
++
++LIMITS = {"rpm", "tpm", "rpd", "tpd", "units_per_day"}
++MODEL_KEYS = LIMITS | {"context", "output", "tools", "parallel", "vision", "input_units", "output_units"}
++DAY = 86400
++
++
++def unique(items):
++    result = {}
++    for key, value in items:
++        if key in result:
++            raise ValueError("Duplicate queue policy key")
++        result[key] = value
++    return result
++
++
++def read_policy(raw):
++    if raw.startswith("/"):
++        raw = Path(raw).read_text(encoding="utf-8")
++    rules = json.loads(raw, object_pairs_hook=unique)
++    if not isinstance(rules, dict) or not rules:
++        raise ValueError("Expected a nonempty map of provider hosts")
++    for host, settings in rules.items():
++        if not re.fullmatch(r"[a-z0-9.-]+", host) or not isinstance(settings, dict):
++            raise ValueError("Invalid queue host")
++        if settings.keys() - LIMITS - {"models", "free_only"} or settings.get("free_only") is not True:
++            raise ValueError("Queue requires explicit free_only and known keys")
++        models = settings.get("models")
++        if not isinstance(models, dict) or not models or "rpm" not in settings:
++            raise ValueError("Provider needs rpm and a model allowlist")
++        for name, rule in models.items():
++            if not name or "*" in name or not isinstance(rule, dict) or rule.keys() - MODEL_KEYS:
++                raise ValueError("Invalid queue model")
++            if host == "openrouter.ai" and name != "openrouter/free" and not name.endswith(":free"):
++                raise ValueError("Only free OpenRouter IDs are allowed")
++            if host == "api.z.ai" and name not in {"glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash"}:
++                raise ValueError("Unapproved Z.ai model")
++            if host == "api.cloudflare.com" and "units_per_day" not in settings:
++                raise ValueError("Set a shared Workers AI unit budget")
++            if not {"context", "output"} <= rule.keys():
++                raise ValueError("Set model context and output reserve")
++            if "units_per_day" in settings or "units_per_day" in rule:
++                if not {"input_units", "output_units"} <= rule.keys():
++                    raise ValueError("Budget requires units per million input and output tokens")
++            for key in rule.keys() & {"tools", "parallel", "vision"}:
++                if type(rule[key]) is not bool:
++                    raise ValueError("Capabilities must be booleans")
++        for cfg in [settings, *models.values()]:
++            for key in cfg.keys() & (LIMITS | {"context", "output", "input_units", "output_units"}):
++                if type(cfg[key]) is not int or not 0 < cfg[key] <= 10**12:
++                    raise ValueError("Invalid queue limit")
++    return rules
++
++
++class Ineligible(ValueError):
++    """A different route is required. Time alone cannot make this request fit."""
++
++
++@dataclass(frozen=True)
++class Demand:
++    tokens: int
++    units: int
++
++
++def demand(host, settings, body, size):
++    model = body.get("model")
++    rule = settings["models"].get(model) if isinstance(model, str) else None
++    if not rule:
++        raise Ineligible("model outside free allowlist")
++    if not isinstance(body.get("messages"), list):
++        raise Ineligible("only chat requests are supported")
++    if any(body.get(k) for k in ("models", "plugins", "web_search_options", "transforms", "functions", "addons", "web_search", "search", "modalities", "audio")):
++        raise Ineligible("unapproved add-on or routing override")
++    if host == "openrouter.ai" and (body.get("provider") or body.get("route")):
++        raise Ineligible("provider override")
++    if body.get("n", 1) != 1 or body.get("best_of", 1) != 1:
++        raise Ineligible("multiple output choices")
++    tools = body.get("tools") or []
++    if not isinstance(tools, list) or any(not isinstance(t, dict) or t.get("type") != "function" for t in tools):
++        raise Ineligible("unapproved hosted tool")
++    messages = body.get("messages", [])
++    if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
++        raise Ineligible("invalid messages")
++    if tools or any(m.get("tool_calls") or m.get("role") == "tool" for m in messages):
++        if not rule.get("tools"):
++            raise Ineligible("tool calls unsupported")
++        if body.get("parallel_tool_calls") and not rule.get("parallel"):
++            raise Ineligible("parallel tools unsupported")
++    for msg in messages:
++        if isinstance(msg.get("content"), list):
++            for part in msg["content"]:
++                kind = part.get("type") if isinstance(part, dict) else None
++                if kind != "text" and not (kind == "image_url" and rule.get("vision")):
++                    raise Ineligible("unsupported modality")
++    # Reserve one token per serialized byte plus framing. Never truncate the conversation.
++    inputs = size + 16 * len(messages)
++    output = rule["output"]
++    limits = ("max_tokens", "max_completion_tokens", "max_output_tokens")
++    if any(k in settings or k in rule for k in ("tpm", "tpd", "units_per_day")) and not any(body.get(k) for k in limits):
++        raise Ineligible("metered route needs an explicit output limit")
++    for key in limits:
++        value = body.get(key)
++        if value is not None:
++            if type(value) is not int or value <= 0:
++                raise Ineligible("invalid output limit")
++            output = max(output, value)
++    total = inputs + output
++    units = (inputs * rule.get("input_units", 0) + output * rule.get("output_units", 0) + 999999) // 1000000
++    for cfg in (settings, rule):
++        if any(total > cfg[k] for k in ("context", "tpm", "tpd") if k in cfg):
++            raise Ineligible("request exceeds route token capacity")
++        if units > cfg.get("units_per_day", units):
++            raise Ineligible("request exceeds route unit capacity")
++    return Demand(total, units)
++
++
++def reset_seconds(value, now):
++    """Accept epoch seconds/milliseconds, duration strings, UTC HTTP dates and ISO dates."""
++    try:
++        if re.fullmatch(r"\d+(?:\.\d+)?", value):
++            num = float(value)
++            if num > 10**12:
++                num /= 1000
++            delay = num - now if num >= 10**9 else num
++        elif re.fullmatch(r"(?:\d+(?:\.\d+)?(?:ms|s|m|h|d))+", value):
++            factors = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": DAY}
++            delay = sum(float(n) * factors[u] for n, u in re.findall(r"(\d+(?:\.\d+)?)(ms|s|m|h|d)", value))
++        else:
++            try:
++                stamp = parsedate_to_datetime(value)
++            except ValueError:
++                stamp = datetime.fromisoformat(value)
++            delay = stamp.timestamp() - now
++        return delay if math.isfinite(delay) and delay > 0 else 0
++    except (ValueError, TypeError, OverflowError, OSError):
++        return 0
++
++
++def exhausted(headers, now):
++    delay = 0
++    for suffix in ("", "-requests", "-tokens"):
++        if headers.get("x-ratelimit-remaining" + suffix) == "0":
++            delay = max(delay, reset_seconds(headers.get("x-ratelimit-reset" + suffix, ""), now))
++    return delay
++
++
++class Ledger:
++    """One atomic decision across all workers using the same local SQLite file."""
++
++    def __init__(self, path):
++        self.path = path or ":memory:"
++        self.lock = threading.Lock()
++        self.db = None
++
++    def connection(self):
++        if self.db is None:
++            db = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
++            db.executescript("""
++                CREATE TABLE IF NOT EXISTS queue_usage(host TEXT, model TEXT, at REAL, tokens INTEGER, units INTEGER);
++                CREATE INDEX IF NOT EXISTS queue_by_host ON queue_usage(host,at);
++                CREATE INDEX IF NOT EXISTS queue_expiry ON queue_usage(at);
++                CREATE TABLE IF NOT EXISTS queue_pause(host TEXT, model TEXT, until REAL, PRIMARY KEY(host,model));
++            """)
++            self.db = db
++        return self.db
++
++    def pause(self, host, model, seconds):
++        with self.lock, self.connection() as db:
++            db.execute("""INSERT INTO queue_pause VALUES(?,?,?) ON CONFLICT(host,model)
++                          DO UPDATE SET until=max(until,excluded.until)""", (host, model, time.time()+seconds))
++
++    def reserve(self, host, settings, model, cost, now=None):
++        with self.lock, self.connection() as db:
++            db.execute("BEGIN IMMEDIATE")
++            now = time.time() if now is None else now
++            midnight = now - now % DAY
++            db.execute("DELETE FROM queue_usage WHERE at <= ?", (now - DAY,))
++            db.execute("DELETE FROM queue_pause WHERE until <= ?", (now,))
++            row = db.execute("SELECT max(until) FROM queue_pause WHERE host=? AND model IN ('',?)",
++                             (host, model)).fetchone()
++            until = row[0] or now
++            remaining = {}
++            for key, policy in (("", settings), (model, settings["models"][model])):
++                values = db.execute("""
++                    SELECT max(at), count(*) FILTER (WHERE at > ?), sum(tokens) FILTER (WHERE at > ?),
++                           count(*) FILTER (WHERE at >= ?), sum(tokens) FILTER (WHERE at >= ?),
++                           sum(units) FILTER (WHERE at >= ?), min(at) FILTER (WHERE at > ?)
++                    FROM queue_usage WHERE host=? AND at >= ? AND (?='' OR model=?)
++                """, (now-60, now-60, midnight, midnight, midnight, now-60, host, min(midnight,now-60), key,key)).fetchone()
++                last, rpm, tpm, rpd, tpd, units, first = values
++                if last is not None and "rpm" in policy:
++                    until = max(until, last + 60 / policy["rpm"])
++                for metric, used, amount in (("rpm",rpm,1), ("tpm",tpm,cost.tokens), ("rpd",rpd,1),
++                                             ("tpd",tpd,cost.tokens), ("units_per_day",units,cost.units)):
++                    if metric not in policy:
++                        continue
++                    left = policy[metric] - (used or 0)
++                    remaining[("model." if key else "host.") + metric] = left
++                    if left < amount:
++                        release = first + 60 if metric in ("rpm", "tpm") else midnight + DAY
++                        until = max(until, release)
++            if until <= now:
++                db.execute("INSERT INTO queue_usage VALUES(?,?,?,?,?)", (host, model, now, cost.tokens, cost.units))
++            return max(0, until - now), remaining

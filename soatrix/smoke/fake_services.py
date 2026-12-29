@@ -75,6 +75,8 @@ class Handler(BaseHTTPRequestHandler):
             SEEN["models"].append(body["model"])
             first = SEEN["models"].count(body["model"]) == 1
             saturated = sum("saturated-" in model for model in SEEN["models"])
+        if "overloaded" in body["model"]:
+            return self.reply(429, {"status": 429, "title": "Too Many Requests. Try again in 60s"})
         if "saturated-" in body["model"] and saturated <= 4:
             return self.reply(429, {"status": 429, "title": "Too Many Requests. Try again in 6s"})
         if "flaky" in body["model"] and first:
