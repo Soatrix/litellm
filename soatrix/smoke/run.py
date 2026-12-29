@@ -34,13 +34,13 @@ def docker(*args: str, check: bool = True) -> str:
     return done.stdout.strip()
 
 
-def call(url: str, body: dict | None = None, key: str = "") -> tuple[int, str]:
+def call(url: str, body: dict | None = None, key: str = "", timeout: int = 200) -> tuple[int, str]:
     headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
     request = urllib.request.Request(url, json.dumps(body).encode() if body is not None else None, headers)
     try:
-        with OPENER.open(request, timeout=200) as response:
+        with OPENER.open(request, timeout=timeout) as response:
             return response.status, response.read().decode()
     except urllib.error.HTTPError as error:
         return error.code, error.read().decode()
@@ -105,9 +105,9 @@ def start_proxy(image: str, policy: dict | None = None) -> str:
     raise RuntimeError("LiteLLM did not become ready:\n" + proxy_log())
 
 
-def messages(url: str, key: str, model: str, **extra: object) -> tuple[int, str]:
+def messages(url: str, key: str, model: str, *, timeout: int = 200, **extra: object) -> tuple[int, str]:
     body = {"model": model, "max_tokens": 200, "messages": [{"role": "user", "content": PRIVATE_TEXT}], **extra}
-    return call(f"{url}/v1/messages", body, key)
+    return call(f"{url}/v1/messages", body, key, timeout=timeout)
 
 
 def answers(url: str, key: str) -> None:
@@ -207,10 +207,16 @@ def provider_switch(url: str, key: str, fake: str, image: str | None = None) -> 
     if image:
         url = start_proxy(image, policy)
     before = len(json.loads(call(f"{fake}/seen")[1])["models"])
-    status, text = messages(url, key, "queue-origin", stream=True)
-    sends = [m for m in json.loads(call(f"{fake}/seen")[1])["models"][before:] if m in models.values()]
-    expect(status == 200 and "message_stop" in text and sends == list(models.values()),
-           (status, text[:400], sends))
+    try:
+        status, text = messages(url, key, "queue-origin", timeout=40, stream=True)
+    except TimeoutError:
+        status, text = 0, "timeout before cooldown expired"
+    sends = json.loads(call(f"{fake}/seen")[1])["models"][before:]
+    if status != 200 or "message_stop" not in text or sends != list(models.values()):
+        log = proxy_log()
+        diagnostic = [line.split("queue: ", 1)[1][:100] for line in log.splitlines() if "queue: " in line]
+        raise AssertionError((status, sends[:10], diagnostic[-4:], text[:180]))
+    print("Observed provider sends", sends, flush=True)
 
 
 def reports_errors(url: str, key: str, fake: str, release: str) -> None:

@@ -14,7 +14,7 @@ model_list:
   - model_name: queue-origin
     litellm_params: {model: nvidia_nim/smoke/overloaded, api_base: "http://busy:9000/v1", api_key: none}
   - model_name: queue-backup
-    litellm_params: {model: openai/smoke-recovery, api_base: "http://alternate:9000/v1", api_key: none}
+    litellm_params: {model: groq/smoke-recovery, api_base: "http://alternate:9000/v1", api_key: none}
 router_settings:
   num_retries: 1
   allowed_fails: 3
