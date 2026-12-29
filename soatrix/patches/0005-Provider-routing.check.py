@@ -62,4 +62,41 @@ async def run():
         assert await send("backup", "two") == 409
         assert rq.QueueMiddleware.wait_before_retry(rq.CURRENT.get(), b"too many requests") is None
 
+async def recovery():
+    rq.get_queue.cache_clear()
+    calls, sent = [], []
+
+    async def respond(request):
+        calls.append(request.url.host)
+        if len(calls) <= 2:
+            return httpx.Response(429, headers={"x-ratelimit-reset": "1s"}, text="daily limit")
+        return httpx.Response(200, text="recovered")
+
+    async def router(scope, receive, send):
+        assert (await receive())["body"] == b"{}"
+        async with rq.client_class()(transport=httpx.MockTransport(respond)) as client:
+            for host, model in (("primary", "one"), ("backup", "two"), ("backup", "unsupported")):
+                res = await client.post(f"https://{host}/chat/completions", json={"model": model, "messages": []})
+                if res.status_code != 429:
+                    break
+        await send({"type": "http.response.start", "status": res.status_code})
+        await send({"type": "http.response.body", "body": res.content})
+
+    initial = [{"type": "http.request", "body": b"{}"}]
+
+    async def receive():
+        if initial:
+            return initial.pop()
+        await asyncio.Event().wait()
+
+    async def send(event):
+        sent.append(event)
+
+    scope = {"method": "POST", "type": "http", "path": "/v1/messages", "headers": []}
+    await asyncio.wait_for(rq.QueueMiddleware(router)(scope, receive, send), 8)
+    assert calls == ["primary", "backup", "primary"], calls
+    assert len(sent) == 2 and sent[0]["status"] == 200 and sent[1]["body"] == b"recovered", sent
+
+
 asyncio.run(run())
+asyncio.run(recovery())

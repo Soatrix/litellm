@@ -5,9 +5,9 @@ Subject: [PATCH] Provider routing
 
 ---
  litellm/llms/custom_httpx/http_handler.py  |   6 +-
- litellm/llms/custom_httpx/request_queue.py | 135 ++++++++++++++++++++-
+ litellm/llms/custom_httpx/request_queue.py | 149 ++++++++++++++++++++-
  litellm/llms/openai/common_utils.py        |   4 +-
- 3 files changed, 140 insertions(+), 5 deletions(-)
+ 3 files changed, 154 insertions(+), 5 deletions(-)
 
 diff --git a/litellm/llms/custom_httpx/http_handler.py b/litellm/llms/custom_httpx/http_handler.py
 index e97e7d7..ce6a994 100644
@@ -35,28 +35,29 @@ index e97e7d7..ce6a994 100644
              mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(
                  transport, verify=ssl_config, cert=cert, http2=use_http2, limits=limits
 diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
-index 48b0ccc..a6ab849 100644
+index 48b0ccc..5429114 100644
 --- a/litellm/llms/custom_httpx/request_queue.py
 +++ b/litellm/llms/custom_httpx/request_queue.py
 @@ -32,6 +32,7 @@ from functools import lru_cache
  from typing import Final
  
  import httpx
-+from litellm.llms.custom_httpx.provider_policy import Ineligible, Ledger, demand, exhausted, read_policy
++from litellm.llms.custom_httpx.provider_policy import Ineligible, Ledger, demand, exhausted, read_policy, reset_seconds
  from litellm.llms.custom_httpx.queue_store import Reservation, Store
  from starlette.types import ASGIApp, Message, Receive, Scope, Send
  
-@@ -62,6 +63,9 @@ class Entry:
+@@ -62,6 +63,10 @@ class Entry:
      deadline: float
      retry_at: float | None = None
      accepted: bool = False
++    dispatching: bool = False
 +    expects_tools: bool = False
 +    expects_images: bool = False
 +    attempted: set[tuple[str, str]] = field(default_factory=set)
      reservation: Reservation | None = None
  
  
-@@ -108,6 +112,9 @@ class RequestQueue:
+@@ -108,6 +113,9 @@ class RequestQueue:
      longest_wait: float = 0.0
      pump: "asyncio.Task[None] | None" = None
  
@@ -66,7 +67,7 @@ index 48b0ccc..a6ab849 100644
      def deadline(self) -> float:
          return time.monotonic() + self.max_wait if self.max_wait else math.inf
  
-@@ -208,6 +215,9 @@ CURRENT: Final[contextvars.ContextVar[Entry | None]] = contextvars.ContextVar("l
+@@ -208,6 +216,9 @@ CURRENT: Final[contextvars.ContextVar[Entry | None]] = contextvars.ContextVar("l
  @lru_cache(maxsize=1)
  def get_queue() -> RequestQueue | None:
      per_minute: Final = float(os.environ.get("LITELLM_QUEUE_PER_MINUTE") or 0)
@@ -76,7 +77,7 @@ index 48b0ccc..a6ab849 100644
      if per_minute == 0:
          return None
      hosts: Final = os.environ.get("LITELLM_QUEUE_HOSTS") or "integrate.api.nvidia.com"
-@@ -216,8 +226,14 @@ def get_queue() -> RequestQueue | None:
+@@ -216,8 +227,14 @@ def get_queue() -> RequestQueue | None:
          raise ValueError("Queue rate and maximum wait must be finite and non-negative")
      LOG.warning("queue: on, %.0f requests a minute to %s", per_minute, hosts)
      path = os.environ.get("LITELLM_QUEUE_DB")
@@ -92,7 +93,7 @@ index 48b0ccc..a6ab849 100644
  
  
  def stated_wait(headers: Mapping[str, str], body: bytes) -> float:
-@@ -254,6 +270,10 @@ class QueueTransport(httpx.AsyncBaseTransport):
+@@ -254,6 +271,10 @@ class QueueTransport(httpx.AsyncBaseTransport):
          await self.inner.aclose()
  
      async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -103,7 +104,7 @@ index 48b0ccc..a6ab849 100644
          if request.method != "POST" or request.url.host not in self.queue.hosts:
              return await self.inner.handle_async_request(request)
          try:
-@@ -304,9 +324,111 @@ class QueueTransport(httpx.AsyncBaseTransport):
+@@ -304,9 +325,124 @@ class QueueTransport(httpx.AsyncBaseTransport):
              await response.aclose()
  
  
@@ -128,8 +129,12 @@ index 48b0ccc..a6ab849 100644
 +            rule = settings["models"][model]
 +            if entry.expects_tools and (not rule.get("tools") or not body.get("tools")):
 +                raise Ineligible("tool definitions lost or unsupported")
-+            if entry.expects_images and not rule.get("vision"):
-+                raise Ineligible("vision unsupported")
++            if entry.expects_images:
++                images = any(isinstance(m.get("content"), list) and
++                             any(part.get("type") == "image_url" for part in m["content"])
++                             for m in body["messages"])
++                if not rule.get("vision") or not images:
++                    raise Ineligible("image lost or unsupported")
 +        except Ineligible as exc:
 +            LOG.warning("queue: skipped provider candidate (%s)", exc)
 +            if entry.retry_at is not None:
@@ -142,7 +147,7 @@ index 48b0ccc..a6ab849 100644
 +            entry.retry_at = min(entry.retry_at or wake, wake)
 +            return refusal(request, "Too Many Requests: temporary provider capacity limit")
 +
-+        if entry.accepted or (host, model) in entry.attempted:
++        if entry.accepted or entry.dispatching or (host, model) in entry.attempted:
 +            if entry.retry_at is not None and not entry.accepted:
 +                return refusal(request, "Too Many Requests: route already tried")
 +            return httpx.Response(409, request=request, headers={"x-should-retry": "false"},
@@ -152,12 +157,14 @@ index 48b0ccc..a6ab849 100644
 +        now = time.monotonic()
 +        if not state.is_open(now):
 +            return busy(state.until - now)
-+        if queue.next_slot > now:
++        if queue.waiting or queue.next_slot > now:
 +            return busy(queue.next_slot - now)
-+        ticket = await queue.turn(entry.session, model, entry.deadline)
-+        if ticket is None:
-+            return busy(state.until - time.monotonic())
++        entry.dispatching = True
++        ticket = None
 +        try:
++            ticket = await queue.turn(entry.session, model, entry.deadline)
++            if ticket is None:
++                return busy(state.until - time.monotonic())
 +            ledger = self.queue.ledger
 +            delay, remaining = await asyncio.to_thread(ledger.reserve, host, settings, model, cost)
 +            LOG.info("queue: host=%s model=%s waiting=%d delay=%.2f remaining_before=%s",
@@ -179,20 +186,27 @@ index 48b0ccc..a6ab849 100644
 +                return response
 +            data = await response.aread()
 +            await response.aclose()
-+            if PERMANENT.search(data):
++            reset = max(reset, stated_wait(response.headers, data),
++                        reset_seconds(response.headers.get("x-ratelimit-reset", ""), time.time()))
++            permanent_check = data
++            if reset:
++                permanent_check = re.sub(rb"daily (?:limit|quota)|requests per day", b"", data, flags=re.I)
++            if PERMANENT.search(permanent_check):
 +                queue.answered(ticket)
 +                headers = httpx.Headers(response.headers)
 +                for name in ("content-length", "content-encoding", "transfer-encoding"):
 +                    headers.pop(name, None)
 +                return httpx.Response(429, headers=headers, content=data, request=request)
-+            queue.refused(ticket, max(reset, stated_wait(response.headers, data)))
++            queue.refused(ticket, reset)
 +            pause = max(1, state.until - time.monotonic())
 +            await asyncio.to_thread(ledger.pause, host, model, pause)
 +            if entry.reservation and not entry.accepted:
 +                await asyncio.to_thread(self.queue.store.update, entry.reservation, "pending")
 +            return busy(pause)
 +        finally:
-+            queue.finished(ticket)
++            entry.dispatching = False
++            if ticket is not None:
++                queue.finished(ticket)
 +
 +
 +class ProviderClient(httpx.AsyncClient):
@@ -216,7 +230,7 @@ index 48b0ccc..a6ab849 100644
          return transport
      return QueueTransport(transport or httpx.AsyncHTTPTransport(), queue)
  
-@@ -410,6 +532,14 @@ class QueueMiddleware:
+@@ -410,6 +546,14 @@ class QueueMiddleware:
                  await asyncio.to_thread(get_queue().store.update, entry.reservation, "closed")
              await send(message)
  
@@ -231,7 +245,7 @@ index 48b0ccc..a6ab849 100644
          CURRENT.set(entry)
          before: Final = {**scope, "state": dict(scope.get("state") or {})}
  
-@@ -417,6 +547,7 @@ class QueueMiddleware:
+@@ -417,6 +561,7 @@ class QueueMiddleware:
          while True:
              attempt = Attempt(deliver)
              entry.retry_at = None
