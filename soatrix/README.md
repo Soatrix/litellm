@@ -85,3 +85,7 @@ Errors go to GlitchTip through the service's `SENTRY_DSN`, the same setting as t
 ## Licence
 
 LiteLLM is MIT, apart from the enterprise parts, which may not be redistributed without a BerriAI licence. Our image leaves them out, and patches may not touch them.
+
+### Inference failure diagnostics
+
+For queued requests, match the generated X-Soatrix-Trace-Id on HTTP errors to queue logs. The provider stage records errors on managed outbound sends. The gateway stage records the status sent back before any client-side error translation. Status 0 means no HTTP status was observed for that event. Attempts count managed sends, elapsed_ms starts at queue entry. Cancellation or a disconnect can occur after a send. Do not infer that replay is safe. An HTTP 200 stream can still contain an application error. These records omit request and response bodies, headers, URLs and exception messages.
