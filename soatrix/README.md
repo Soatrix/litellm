@@ -49,20 +49,24 @@ The chain is the same as for Paperclip: one Fix, one QA verdict on the exact hea
 
 ## The request queue
 
-Requests over a per-minute limit wait instead of failing. Set these on the LiteLLM service:
+The Soatrix image spaces NVIDIA sends at 30 per minute by default. Local retries and fallbacks count. Sessions take turns. After two refusals a cooling model gives the router a chance to use a fallback. If all candidates are busy, the proxy waits and retries before committing a response. No waiting after an error is possible once streaming has started.
 
-| Variable | Meaning | In our image |
+| Environment variable | Default | Behaviour |
 |---|---|---|
-| `LITELLM_QUEUE_PER_MINUTE` | Requests a minute to NVIDIA, evenly spaced. `0` turns the queue off | `30` |
-| `LITELLM_QUEUE_HOSTS` | Provider hosts it covers, separated by commas | `integrate.api.nvidia.com` |
-| `LITELLM_QUEUE_MAX_WAIT` | Longest wait in seconds | `150` |
+| `LITELLM_QUEUE_PER_MINUTE` | 30 in this image | Set to 0 to disable queueing |
+| `LITELLM_QUEUE_HOSTS` | `integrate.api.nvidia.com` | Comma-separated exact upstream host names |
+| `LITELLM_QUEUE_MAX_WAIT` | 0 | Zero or unset removes the queue deadline. A positive number limits queue waits in seconds, excluding an active upstream call |
+| `LITELLM_QUEUE_DB` | unset | Optional absolute SQLite path on a private writable local volume shared by workers on one host |
 
-- Agents take turns, told apart by the session id that Claude Code sends.
-- Every send counts, also LiteLLM's own retries and fallbacks.
-- A model that NVIDIA refuses is paused for 15, 30, then 60 seconds. After the second refusal in a row, LiteLLM's fallbacks get their chance.
-- After the longest wait the client gets a 429 and sends the request again. Claude Code does this by itself.
-- The queue is per process, so run one LiteLLM worker. A restart drops waiting requests.
-- Look for lines starting with `queue:` in the LiteLLM log.
+Remove any previous 150-second override to enable indefinite waiting. Retry-After seconds and HTTP dates take precedence over the default 15, 30 and 60 second provider pauses. The proxy handles temporary 429s on POST routes ending in /messages, /chat/completions, /completions, /embeddings and /responses. Key limits wait, known billing and permanent quota errors pass through. Other HTTP status codes pass through. Waiting ends on client disconnect. No prompts or keys are logged by the queue. Look for `queue:` in LiteLLM logs.
+
+### Rollout and Paperclip
+
+1. Use one worker without a database. To share the send rate and provider pauses across local workers, mount a persistent directory writable by UID 65532 and set `LITELLM_QUEUE_DB=/var/lib/soatrix-queue/queue.db` on all workers. Use the same local filesystem with SQLite locking, never independent copies or a network share. Storage errors fail closed. Monitor disk usage and lock contention.
+2. Test one Paperclip canary against a saturated test provider. Check client request timeout, intermediary idle limits, adapter wall time and the claude-local outputIdleTimeoutSec watchdog (default 900 seconds, 0 disables that watchdog). Set these to accommodate the expected backlog under your operating policy. A silent HTTP connection cannot override an external timeout. Keep cancellation available. Check queue depth and memory before raising concurrency.
+3. For recoverable waiting, supply a unique, stable X-Soatrix-Request-Id per logical inference POST with Authorization, X-API-Key or X-LiteLLM-API-Key. Never reuse a session or run ID for separate turns. On a connection loss, wait at least 30 seconds after the old worker stops renewing, then resubmit the same path, query, body bytes, credentials and ID. The shared scheduler restores the pending reservation's age. A live duplicate, mismatched body, completed or uncertain send returns 409. Reconcile a 409 with the original run before any new submission. Records are eligible for cleanup 24 hours after lease expiry.
+4. A restart closes sockets. Only hashed identifiers, timestamps and scheduling state persist. Recovery requires client resubmission, and unmodified clients cannot resume a previous reservation automatically. The send fence covers the configured queued transport only. Do not assume exactly-once execution across other providers or external tool calls.
+5. Verify the canary receives one complete response after capacity returns, with no second agent run. Restore the prior finite policy with `LITELLM_QUEUE_MAX_WAIT=150`. Drain before changing database settings or reverting the image. Keep the volume for reconciliation.
 
 ## Errors
 

@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Soatrix <soatrix@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 12:59:59 +1300
+Subject: [PATCH] Shared queue
+
+---
+ litellm/llms/custom_httpx/queue_store.py   | 138 +++++++++++++++++++++
+ litellm/llms/custom_httpx/request_queue.py |  49 +++++++-
+ 2 files changed, 182 insertions(+), 5 deletions(-)
+ create mode 100644 litellm/llms/custom_httpx/queue_store.py
+
+diff --git a/litellm/llms/custom_httpx/queue_store.py b/litellm/llms/custom_httpx/queue_store.py
+new file mode 100644
+index 0000000..d7426cb
+--- /dev/null
++++ b/litellm/llms/custom_httpx/queue_store.py
+@@ -0,0 +1,138 @@
++"""Single-host shared pacing and restart recovery. Only opaque identifiers are stored."""
++
++import asyncio
++import hashlib
++import sqlite3
++import time
++import uuid
++from contextlib import closing, contextmanager
++from dataclasses import dataclass
++
++LEASE = 30
++RETENTION = 86400
++
++
++def digest(*parts: bytes) -> str:
++    h = hashlib.sha256()
++    for part in parts:
++        h.update(len(part).to_bytes(8, "big"))
++        h.update(part)
++    return h.hexdigest()
++
++
++@dataclass
++class Reservation:
++    key: str
++    fingerprint: str
++    owner: str
++    position: float
++
++    @classmethod
++    def from_request(cls, headers, scope, body):
++        token = headers.get(b"x-soatrix-request-id")
++        if not token:
++            return None
++        auth = [headers.get(k, "").encode() for k in (b"authorization", b"x-api-key", b"x-litellm-api-key")]
++        if not any(auth):
++            return None
++        return cls(digest(*auth, token.encode()), digest(scope["path"].encode(), scope.get("query_string", b""), body),
++                   uuid.uuid4().hex, time.time())
++
++
++class Store:
++    def __init__(self, path):
++        self.path = path
++        self.ready = False
++
++    @contextmanager
++    def transaction(self):
++        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
++            db.execute("BEGIN IMMEDIATE")
++            if not self.ready:
++                db.execute("CREATE TABLE IF NOT EXISTS requests (k TEXT PRIMARY KEY, fingerprint, owner, position, expires, state)")
++                db.execute("CREATE TABLE IF NOT EXISTS slots (k TEXT PRIMARY KEY, available REAL)")
++                db.execute("CREATE TABLE IF NOT EXISTS waiting (id TEXT PRIMARY KEY, session, model, position, expires)")
++                db.execute("CREATE TABLE IF NOT EXISTS served (session TEXT PRIMARY KEY, stamp REAL)")
++            yield db
++        self.ready = True
++
++    def claim(self, r):
++        with self.transaction() as db:
++            now = time.time()
++            db.execute("DELETE FROM requests WHERE expires < ?", (now - RETENTION,))
++            row = db.execute("SELECT fingerprint,position,expires,state FROM requests WHERE k=?", (r.key,)).fetchone()
++            if row:
++                fingerprint, position, expires, state = row
++                if fingerprint != r.fingerprint or expires > now or state != "pending":
++                    return False
++                r.position = position
++            db.execute("INSERT OR REPLACE INTO requests VALUES (?,?,?,?,?, 'pending')",
++                       (r.key, r.fingerprint, r.owner, r.position, now + LEASE))
++            return True
++
++    def update(self, r, state=None):
++        with self.transaction() as db:
++            result = db.execute("UPDATE requests SET state=coalesce(?,state), expires=? WHERE k=? AND owner=?",
++                                (state, time.time() + LEASE, r.key, r.owner))
++            if result.rowcount != 1:
++                raise RuntimeError("Queue reservation superseded")
++
++    async def renew(self, r):
++        while True:
++            await asyncio.sleep(LEASE / 3)
++            await asyncio.to_thread(self.update, r)
++
++    def poll(self, key, session, model, position, interval, reservation):
++        with self.transaction() as db:
++            now = time.time()
++            db.execute("DELETE FROM waiting WHERE expires < ?", (now,))
++            db.execute("DELETE FROM served WHERE stamp < ?", (now - 3600,))
++            db.execute("DELETE FROM slots WHERE available <= ?", (now,))
++            db.execute("INSERT OR REPLACE INTO waiting VALUES (?,?,?,?,?)",
++                       (key, session, model, position, now + 5))
++            slot = db.execute("SELECT available FROM slots WHERE k='*'").fetchone()
++            if slot:
++                return min(1, slot[0] - now)
++            first = db.execute("""
++                SELECT w.id FROM waiting w LEFT JOIN served s ON s.session=w.session
++                LEFT JOIN slots p ON p.k=w.model WHERE p.k IS NULL
++                ORDER BY coalesce(s.stamp,w.position),w.position,w.rowid LIMIT 1
++            """).fetchone()
++            if not first or first[0] != key:
++                return 0.2
++            if reservation:
++                result = db.execute("UPDATE requests SET state='sent',expires=? WHERE k=? AND owner=?",
++                                    (now + LEASE, reservation.key, reservation.owner))
++                if result.rowcount != 1:
++                    raise RuntimeError("Queue reservation superseded")
++            db.execute("DELETE FROM waiting WHERE id=?", (key,))
++            db.execute("INSERT OR REPLACE INTO served VALUES (?,?)", (session, now))
++            db.execute("INSERT OR REPLACE INTO slots VALUES ('*',?)", (now + interval,))
++            return 0
++
++    def remove(self, key):
++        with self.transaction() as db:
++            db.execute("DELETE FROM waiting WHERE id=?", (key,))
++
++    def pause(self, model, seconds):
++        with self.transaction() as db:
++            db.execute("""INSERT INTO slots VALUES (?,?) ON CONFLICT(k)
++                          DO UPDATE SET available=max(available, excluded.available)""",
++                       (digest(model.encode()), time.time() + seconds))
++
++    async def acquire(self, session, model, deadline, interval, reservation):
++        key = uuid.uuid4().hex
++        position = reservation.position if reservation else time.time()
++        granted = False
++        try:
++            while time.monotonic() < deadline:
++                delay = await asyncio.to_thread(self.poll, key, digest(session.encode()), digest(model.encode()),
++                                                position, interval, reservation)
++                if not delay:
++                    granted = True
++                    return time.monotonic() < deadline
++                await asyncio.sleep(min(delay, max(0, deadline - time.monotonic())))
++            return False
++        finally:
++            if not granted:
++                await asyncio.to_thread(self.remove, key)
+diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
+index 4c1578b..48b0ccc 100644
+--- a/litellm/llms/custom_httpx/request_queue.py
++++ b/litellm/llms/custom_httpx/request_queue.py
+@@ -13,7 +13,7 @@ Settings (environment variables):
+   LITELLM_QUEUE_HOSTS       provider hosts it covers, separated by commas (default integrate.api.nvidia.com)
+   LITELLM_QUEUE_MAX_WAIT    seconds a request may wait (0 or unset means no queue deadline)
+ 
+-The queue lives in one process, so with several workers each has its own.
++LITELLM_QUEUE_DB enables shared pacing and resumable reservations on a local volume.
+ """
+ 
+ import asyncio
+@@ -32,6 +32,7 @@ from functools import lru_cache
+ from typing import Final
+ 
+ import httpx
++from litellm.llms.custom_httpx.queue_store import Reservation, Store
+ from starlette.types import ASGIApp, Message, Receive, Scope, Send
+ 
+ LOG: Final = logging.getLogger("litellm.request_queue")
+@@ -61,6 +62,7 @@ class Entry:
+     deadline: float
+     retry_at: float | None = None
+     accepted: bool = False
++    reservation: Reservation | None = None
+ 
+ 
+ @dataclass(eq=False)
+@@ -97,6 +99,7 @@ class RequestQueue:
+     per_minute: float
+     max_wait: float
+     hosts: frozenset[str]
++    store: Store | None = None
+     waiting: list[Ticket] = field(default_factory=list)
+     models: dict[str, ModelState] = field(default_factory=dict)
+     sessions: dict[str, float] = field(default_factory=dict)
+@@ -212,7 +215,9 @@ def get_queue() -> RequestQueue | None:
+     if per_minute < 0 or max_wait < 0 or not math.isfinite(max_wait) or not math.isfinite(per_minute):
+         raise ValueError("Queue rate and maximum wait must be finite and non-negative")
+     LOG.warning("queue: on, %.0f requests a minute to %s", per_minute, hosts)
+-    return RequestQueue(per_minute, max_wait, frozenset(host.strip() for host in hosts.split(",")))
++    path = os.environ.get("LITELLM_QUEUE_DB")
++    return RequestQueue(per_minute, max_wait, frozenset(host.strip() for host in hosts.split(",")),
++                        store=Store(path) if path else None)
+ 
+ 
+ def stated_wait(headers: Mapping[str, str], body: bytes) -> float:
+@@ -268,6 +273,12 @@ class QueueTransport(httpx.AsyncBaseTransport):
+                 entry.retry_at = until if entry.retry_at is None else min(entry.retry_at, until)
+                 return refusal(request, f"Too Many Requests: {model} is refused by the provider or the queue is full")
+             try:
++                store = self.queue.store
++                if store:
++                    if not await store.acquire(entry.session, model, entry.deadline, 60 / self.queue.per_minute, entry.reservation):
++                        entry.retry_at = time.monotonic()
++                        return refusal(request, "Rate limit queue: waited too long.")
++                    ticket.sent = time.monotonic()
+                 response = await self.inner.handle_async_request(request)
+                 if response.status_code != 429:
+                     if response.is_success:
+@@ -283,6 +294,11 @@ class QueueTransport(httpx.AsyncBaseTransport):
+                         headers.pop(key, None)
+                     return httpx.Response(429, headers=headers, content=body)
+                 self.queue.refused(ticket, stated_wait(response.headers, body))
++                if store:
++                    remaining = self.queue.model(model).until - time.monotonic()
++                    await asyncio.to_thread(store.pause, model, remaining)
++                    if entry.reservation and not entry.accepted:
++                        await asyncio.to_thread(store.update, entry.reservation, "pending")
+             finally:
+                 self.queue.finished(ticket)
+             await response.aclose()
+@@ -371,12 +387,35 @@ class QueueMiddleware:
+         headers: Final = {k.lower(): v.decode("latin-1") for k, v in scope["headers"]}
+         session: Final = headers.get(b"x-claude-code-session-id") or f"request {id(scope)}"
+         entry: Final = Entry(session, queue.deadline())
++        store = queue.store
++        reservation = Reservation.from_request(headers, scope, body) if store else None
++        if not store or not reservation:
++            await self.dispatch(scope, body, left, send, entry)
++            return
++        if not await asyncio.to_thread(store.claim, reservation):
++            await send({"type": "http.response.start", "status": 409, "headers": [(b"content-type", b"application/json")]})
++            await send({"type": "http.response.body", "body": b'{"error":{"message":"Duplicate or uncertain queue request"}}'})
++            return
++        entry.reservation = reservation
++        lease = asyncio.create_task(store.renew(reservation))
++        try:
++            await self.dispatch(scope, body, left, send, entry)
++        finally:
++            lease.cancel()
++            await asyncio.gather(lease, return_exceptions=True)
++
++    async def dispatch(self, scope, body, left, send, entry):
++        async def deliver(message):
++            if message["type"] == "http.response.start" and entry.reservation:
++                await asyncio.to_thread(get_queue().store.update, entry.reservation, "closed")
++            await send(message)
++
+         CURRENT.set(entry)
+         before: Final = {**scope, "state": dict(scope.get("state") or {})}
+ 
+         retries = 0
+         while True:
+-            attempt = Attempt(send)
++            attempt = Attempt(deliver)
+             entry.retry_at = None
+             await self.app(scope, self.replay(body, left), attempt)
+             if not attempt.held:
+@@ -391,10 +430,10 @@ class QueueMiddleware:
+                 LOG.info("queue: requeue after temporary 429, attempt %d, delay %.1fs", retries, wait)
+             if wait is None:
+                 for message in attempt.held:
+-                    await send(message)
++                    await deliver(message)
+                 return
+             if time.monotonic() + wait >= entry.deadline:
+-                await self.hand_back(send)
++                await self.hand_back(deliver)
+                 return
+             await asyncio.sleep(wait)
+             scope.clear()
