@@ -10,10 +10,10 @@ Subject: [PATCH] Provider routing
  3 files changed, 154 insertions(+), 5 deletions(-)
 
 diff --git a/litellm/llms/custom_httpx/http_handler.py b/litellm/llms/custom_httpx/http_handler.py
-index e97e7d7..ce6a994 100644
+index 7bd64613..9b7ba02f 100644
 --- a/litellm/llms/custom_httpx/http_handler.py
 +++ b/litellm/llms/custom_httpx/http_handler.py
-@@ -878,8 +878,10 @@ class AsyncHTTPHandler:
+@@ -1033,8 +1033,10 @@ class AsyncHTTPHandler:
          ssl_verify: VerifyTypes | None = None,
          shared_session: Optional["ClientSession"] = None,
      ) -> httpx.AsyncClient:
@@ -25,7 +25,7 @@ index e97e7d7..ce6a994 100644
                  transport=self.transport,
                  event_hooks=event_hooks,
                  timeout=timeout if timeout is not None else _DEFAULT_TIMEOUT,
-@@ -915,7 +917,7 @@ class AsyncHTTPHandler:
+@@ -1072,7 +1074,7 @@ class AsyncHTTPHandler:
          default_headers: Final = get_default_headers()
          trust_env: Final = not (replaces_aiohttp and _aiohttp_env_proxies_disabled())
  
@@ -35,7 +35,7 @@ index e97e7d7..ce6a994 100644
              mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(
                  transport, verify=ssl_config, cert=cert, http2=use_http2, limits=limits
 diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
-index 48b0ccc..5429114 100644
+index 48b0ccc0..5429114b 100644
 --- a/litellm/llms/custom_httpx/request_queue.py
 +++ b/litellm/llms/custom_httpx/request_queue.py
 @@ -32,6 +32,7 @@ from functools import lru_cache
@@ -254,10 +254,10 @@ index 48b0ccc..5429114 100644
              if not attempt.held:
                  return
 diff --git a/litellm/llms/openai/common_utils.py b/litellm/llms/openai/common_utils.py
-index fedc8fe..1acb63a 100644
+index 71874974..d805644b 100644
 --- a/litellm/llms/openai/common_utils.py
 +++ b/litellm/llms/openai/common_utils.py
-@@ -640,6 +640,8 @@ class BaseOpenAILLM:
+@@ -658,6 +658,8 @@ class BaseOpenAILLM:
  
              return httpx.AsyncClient(transport=MockOpenAITransport())
  
@@ -265,13 +265,13 @@ index fedc8fe..1acb63a 100644
 +
          # Get unified SSL configuration
          ssl_config: Final = get_ssl_configuration()
-         transport: Final = with_queue(
-@@ -650,7 +652,7 @@ class BaseOpenAILLM:
-             )
-         )
+         use_http2: Final = http2_enabled()
+@@ -669,7 +671,7 @@ class BaseOpenAILLM:
+                 shared_session=shared_session, http2=use_http2, limits=limits, keepalive_timeout=normalized_keepalive,
+             ))
  
 -        return httpx.AsyncClient(
 +        return client_class()(
              verify=ssl_config,
              transport=transport,
-             mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(transport, verify=ssl_config, cert=None),
+             mounts=AsyncHTTPHandler.create_httpx_proxy_mounts(

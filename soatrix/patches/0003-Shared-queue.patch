@@ -11,7 +11,7 @@ Subject: [PATCH] Shared queue
 
 diff --git a/litellm/llms/custom_httpx/queue_store.py b/litellm/llms/custom_httpx/queue_store.py
 new file mode 100644
-index 0000000..d7426cb
+index 00000000..d7426cb3
 --- /dev/null
 +++ b/litellm/llms/custom_httpx/queue_store.py
 @@ -0,0 +1,138 @@
@@ -154,7 +154,7 @@ index 0000000..d7426cb
 +            if not granted:
 +                await asyncio.to_thread(self.remove, key)
 diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
-index 4c1578b..48b0ccc 100644
+index 4c1578bf..48b0ccc0 100644
 --- a/litellm/llms/custom_httpx/request_queue.py
 +++ b/litellm/llms/custom_httpx/request_queue.py
 @@ -13,7 +13,7 @@ Settings (environment variables):

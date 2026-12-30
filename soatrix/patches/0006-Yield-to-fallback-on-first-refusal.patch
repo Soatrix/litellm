@@ -9,7 +9,7 @@ Subject: [PATCH] Yield to fallback on first refusal
  2 files changed, 45 insertions(+), 18 deletions(-)
 
 diff --git a/litellm/llms/custom_httpx/queue_store.py b/litellm/llms/custom_httpx/queue_store.py
-index d7426cb..390c8f9 100644
+index d7426cb3..390c8f92 100644
 --- a/litellm/llms/custom_httpx/queue_store.py
 +++ b/litellm/llms/custom_httpx/queue_store.py
 @@ -39,6 +39,10 @@ class Reservation:
@@ -59,7 +59,7 @@ index d7426cb..390c8f9 100644
                      granted = True
                      return time.monotonic() < deadline
 diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
-index 5429114..e472d29 100644
+index 5429114b..e472d296 100644
 --- a/litellm/llms/custom_httpx/request_queue.py
 +++ b/litellm/llms/custom_httpx/request_queue.py
 @@ -33,7 +33,7 @@ from typing import Final
