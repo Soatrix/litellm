@@ -8,7 +8,7 @@ Subject: [PATCH] Router cooldown
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
-index e472d29..71b0ab4 100644
+index e472d296..71b0ab4a 100644
 --- a/litellm/llms/custom_httpx/request_queue.py
 +++ b/litellm/llms/custom_httpx/request_queue.py
 @@ -42,7 +42,9 @@ KEY_LIMIT: Final = re.compile(rb"rate limit exceeded for (api_key|key|user|team|

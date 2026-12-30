@@ -8,7 +8,7 @@ Subject: [PATCH] Trace inference
  1 file changed, 48 insertions(+), 3 deletions(-)
 
 diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
-index 71b0ab4..8e08f81 100644
+index 71b0ab4a..8e08f815 100644
 --- a/litellm/llms/custom_httpx/request_queue.py
 +++ b/litellm/llms/custom_httpx/request_queue.py
 @@ -25,6 +25,7 @@ from email.utils import parsedate_to_datetime

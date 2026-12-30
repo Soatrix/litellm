@@ -6,14 +6,14 @@ Subject: [PATCH] Make requests wait in a queue
 Requests over the key's or the provider's per-minute limit wait for a free slot instead of failing with a 429.
 ---
  litellm/llms/custom_httpx/request_queue.py | 384 +++++++++++++++++++++
- litellm/llms/openai/common_utils.py        |  11 +-
+ litellm/llms/openai/common_utils.py        |  13 +-
  litellm/proxy/proxy_server.py              |   2 +
- 3 files changed, 393 insertions(+), 4 deletions(-)
+ 3 files changed, 391 insertions(+), 8 deletions(-)
  create mode 100644 litellm/llms/custom_httpx/request_queue.py
 
 diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
 new file mode 100644
-index 0000000..0f3f5da
+index 00000000..0f3f5dac
 --- /dev/null
 +++ b/litellm/llms/custom_httpx/request_queue.py
 @@ -0,0 +1,384 @@
@@ -402,39 +402,41 @@ index 0000000..0f3f5da
 +        await send({"type": "http.response.start", "status": 429, "headers": headers})
 +        await send({"type": "http.response.body", "body": body})
 diff --git a/litellm/llms/openai/common_utils.py b/litellm/llms/openai/common_utils.py
-index 9b99293..fedc8fe 100644
+index a5ae5ec6..71874974 100644
 --- a/litellm/llms/openai/common_utils.py
 +++ b/litellm/llms/openai/common_utils.py
-@@ -44,6 +44,7 @@ from litellm.llms.custom_httpx.http_handler import (
-     get_ssl_configuration,
+@@ -47,6 +47,7 @@ from litellm.llms.custom_httpx.http_handler import (
      http2_enabled,
+     normalize_keepalive_timeout,
  )
 +from litellm.llms.custom_httpx.request_queue import with_queue
  from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
  
  
-@@ -641,10 +642,12 @@ class BaseOpenAILLM:
- 
-         # Get unified SSL configuration
-         ssl_config: Final = get_ssl_configuration()
+@@ -663,14 +664,10 @@ class BaseOpenAILLM:
+         replaces_aiohttp: Final = use_http2 and AsyncHTTPHandler.should_use_aiohttp_transport()
+         normalized_keepalive: Final = normalize_keepalive_timeout(keepalive_timeout)
+         limits: Final = build_httpx_limits(replaces_aiohttp=replaces_aiohttp, keepalive_timeout=normalized_keepalive)
 -        transport: Final = AsyncHTTPHandler.create_async_transport(
 -            ssl_context=(ssl_config if isinstance(ssl_config, ssl.SSLContext) else None),
 -            ssl_verify=ssl_config if isinstance(ssl_config, bool) else None,
 -            shared_session=shared_session,
-+        transport: Final = with_queue(
-+            AsyncHTTPHandler.create_async_transport(
-+                ssl_context=(ssl_config if isinstance(ssl_config, ssl.SSLContext) else None),
-+                ssl_verify=ssl_config if isinstance(ssl_config, bool) else None,
-+                shared_session=shared_session,
-+            )
-         )
+-            http2=use_http2,
+-            limits=limits,
+-            keepalive_timeout=normalized_keepalive,
+-        )
++        transport: Final = with_queue(AsyncHTTPHandler.create_async_transport(
++                ssl_context=(ssl_config if isinstance(ssl_config, ssl.SSLContext) else None), ssl_verify=ssl_config if isinstance(ssl_config, bool) else None,
++                shared_session=shared_session, http2=use_http2, limits=limits, keepalive_timeout=normalized_keepalive,
++            ))
  
          return httpx.AsyncClient(
+             verify=ssl_config,
 diff --git a/litellm/proxy/proxy_server.py b/litellm/proxy/proxy_server.py
-index 1083f17..3985ad7 100644
+index 5d09cfcb..15fa50fd 100644
 --- a/litellm/proxy/proxy_server.py
 +++ b/litellm/proxy/proxy_server.py
-@@ -1030,6 +1030,7 @@ from litellm.proxy.middleware.per_request_root_path_middleware import (
+@@ -1040,6 +1040,7 @@ from litellm.proxy.middleware.per_request_root_path_middleware import (
  )
  from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
  from litellm.proxy.middleware.relative_slash_redirect_middleware import RelativeSlashRedirectMiddleware
@@ -442,7 +444,7 @@ index 1083f17..3985ad7 100644
  from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
  from litellm.proxy.middleware.request_size_limit_middleware import (
      RequestSizeLimitMiddleware,
-@@ -3276,6 +3277,7 @@ _ROUTE_MAX_REQUEST_SIZE_MB: Final[Mapping[tuple[str, str], float]] = MappingProx
+@@ -3024,6 +3025,7 @@ _ROUTE_MAX_REQUEST_SIZE_MB: Final[Mapping[tuple[str, str], float]] = MappingProx
  )
  
  
