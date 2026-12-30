@@ -89,3 +89,9 @@ LiteLLM is MIT, apart from the enterprise parts, which may not be redistributed 
 ### Inference failure diagnostics
 
 For queued requests, match the generated X-Soatrix-Trace-Id on HTTP errors to queue logs. The provider stage records errors on managed outbound sends. The gateway stage records the status sent back before any client-side error translation. Status 0 means no HTTP status was observed for that event. Attempts count managed sends, elapsed_ms starts at queue entry. Cancellation or a disconnect can occur after a send. Do not infer that replay is safe. An HTTP 200 stream can still contain an application error. These records omit request and response bodies, headers, URLs and exception messages.
+
+### Bound concurrent sends per provider
+
+Optional host setting `max_inflight` accepts an integer from 1 to 1024. Omit it to preserve the existing behaviour. Choose a value from the actual upstream allowance. This is separate from RPM and covers all listed models on one exact host. It cannot combine separate hostnames for one shared account. Saturation returns a temporary refusal to the existing fallback path before reserving tokens. The slot stays occupied until response close, stream exhaustion or cancellation. A successful stream must always be consumed or closed by its caller.
+
+Use one worker in memory. For multiple workers use the same private local queue database path on Linux and identical settings for all workers. The queue uses advisory locks on sibling .slot files. Do not delete those files while workers are active. Closing handles or exiting a worker frees its locks. Drain before changing policy. To roll back, remove max_inflight and restart after draining. Validate fallback with a separately approved provider, matching tool support and context, and an independent quota before directing production traffic.

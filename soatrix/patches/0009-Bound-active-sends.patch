@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Soatrix <soatrix@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:20:55 +1300
+Subject: [PATCH] Bound active sends
+
+---
+ litellm/llms/custom_httpx/provider_policy.py | 30 ++++++++++++++++++-
+ litellm/llms/custom_httpx/request_queue.py   | 31 ++++++++++++++++++++
+ 2 files changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/litellm/llms/custom_httpx/provider_policy.py b/litellm/llms/custom_httpx/provider_policy.py
+index c1ba868..5599ee9 100644
+--- a/litellm/llms/custom_httpx/provider_policy.py
++++ b/litellm/llms/custom_httpx/provider_policy.py
+@@ -34,8 +34,12 @@ def read_policy(raw):
+     for host, settings in rules.items():
+         if not re.fullmatch(r"[a-z0-9.-]+", host) or not isinstance(settings, dict):
+             raise ValueError("Invalid queue host")
+-        if settings.keys() - LIMITS - {"models", "free_only"} or settings.get("free_only") is not True:
++        if settings.keys() - LIMITS - {"models", "free_only", "max_inflight"} or settings.get("free_only") is not True:
+             raise ValueError("Queue requires explicit free_only and known keys")
++        if "max_inflight" in settings:
++            cap = settings["max_inflight"]
++            if type(cap) is not int or not 1 <= cap <= 1024:
++                raise ValueError("Invalid max_inflight")
+         models = settings.get("models")
+         if not isinstance(models, dict) or not models or "rpm" not in settings:
+             raise ValueError("Provider needs rpm and a model allowlist")
+@@ -162,6 +166,30 @@ class Ledger:
+         self.path = path or ":memory:"
+         self.lock = threading.Lock()
+         self.db = None
++        self.slots = {}
++
++    def try_slot(self, host, limit):
++        if self.path == ":memory:":
++            with self.lock:
++                gate = self.slots.setdefault(host, threading.BoundedSemaphore(limit))
++            return gate.release if gate.acquire(blocking=False) else None
++
++        import fcntl
++        import hashlib
++
++        key = hashlib.sha256(host.encode()).hexdigest()[:24]
++        for number in range(limit):
++            handle = open(f"{self.path}.{key}.{number}.slot", "ab")
++            try:
++                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
++            except BlockingIOError:
++                handle.close()
++                continue
++            except BaseException:
++                handle.close()
++                raise
++            return handle.close
++        return None
+ 
+     def connection(self):
+         if self.db is None:
+diff --git a/litellm/llms/custom_httpx/request_queue.py b/litellm/llms/custom_httpx/request_queue.py
+index 8e08f81..01fb8f9 100644
+--- a/litellm/llms/custom_httpx/request_queue.py
++++ b/litellm/llms/custom_httpx/request_queue.py
+@@ -290,6 +290,27 @@ def refusal(request: httpx.Request, message: str) -> httpx.Response:
+     )
+ 
+ 
++class SlotStream(httpx.AsyncByteStream):
++    def __init__(self, stream, release):
++        self.stream = stream
++        self.release = release
++
++    async def __aiter__(self):
++        try:
++            async for part in self.stream:
++                yield part
++        finally:
++            await self.aclose()
++
++    async def aclose(self):
++        release, self.release = self.release, None
++        if release is not None:
++            try:
++                await self.stream.aclose()
++            finally:
++                release()
++
++
+ class QueueTransport(httpx.AsyncBaseTransport):
+     def __init__(self, inner: httpx.AsyncBaseTransport, queue: RequestQueue, *, routed: bool = False) -> None:
+         self.routed = routed
+@@ -423,11 +444,16 @@ class QueueTransport(httpx.AsyncBaseTransport):
+             return busy(queue.next_slot - now)
+         entry.dispatching = True
+         ticket = None
++        release = None
+         try:
+             ticket = await queue.turn(entry.session, model, entry.deadline)
+             if ticket is None:
+                 return busy(state.until - time.monotonic())
+             ledger = self.queue.ledger
++            if "max_inflight" in settings:
++                release = ledger.try_slot(host, settings["max_inflight"])
++                if release is None:
++                    return busy(1)
+             delay, remaining = await asyncio.to_thread(ledger.reserve, host, settings, model, cost)
+             LOG.info("queue: host=%s model=%s waiting=%d delay=%.2f remaining_before=%s",
+                      host, model, len(queue.waiting), delay, remaining)
+@@ -445,6 +471,9 @@ class QueueTransport(httpx.AsyncBaseTransport):
+                 if reset:
+                     await asyncio.to_thread(ledger.pause, host, model, reset)
+                 LOG.info("queue: host=%s model=%s status=%d reset=%.1f", host, model, response.status_code, reset)
++                if release is not None and not response.is_closed:
++                    response.stream = SlotStream(response.stream, release)
++                    release = None
+                 return response
+             data = await response.aread()
+             await response.aclose()
+@@ -466,6 +495,8 @@ class QueueTransport(httpx.AsyncBaseTransport):
+                 await asyncio.to_thread(self.queue.store.update, entry.reservation, "pending")
+             return busy(pause)
+         finally:
++            if release is not None:
++                release()
+             entry.dispatching = False
+             if ticket is not None:
+                 queue.finished(ticket)
